@@ -19,10 +19,12 @@ interface UserEditDialogProps {
   editingUser: User | null;
   formData: UserUpdate;
   onFormDataChange: (data: UserUpdate) => void;
+  /** Only superusers see or change superuser status */
+  canSetSuperuser: boolean;
 }
 
 const UserEditDialog: React.FC<UserEditDialogProps> = React.memo(
-  ({ open, onClose, onSubmit, editingUser, formData, onFormDataChange }) => {
+  ({ open, onClose, onSubmit, editingUser, formData, onFormDataChange, canSetSuperuser }) => {
     if (!editingUser) return null;
 
     return (
@@ -43,6 +45,7 @@ const UserEditDialog: React.FC<UserEditDialogProps> = React.memo(
             <FormControlLabel
               control={
                 <Switch
+                  disabled={!!editingUser.is_root}
                   checked={formData.is_active ?? true}
                   onChange={(e) =>
                     onFormDataChange({
@@ -52,9 +55,10 @@ const UserEditDialog: React.FC<UserEditDialogProps> = React.memo(
                   }
                 />
               }
-              label="Active"
+              label={editingUser.is_root ? "Active (the account root can't be deactivated)" : "Active"}
             />
 
+            {canSetSuperuser && (
             <FormControlLabel
               control={
                 <Switch
@@ -69,6 +73,7 @@ const UserEditDialog: React.FC<UserEditDialogProps> = React.memo(
               }
               label="Superuser"
             />
+            )}
           </Box>
         </DialogContent>
         <DialogActions>

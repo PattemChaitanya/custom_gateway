@@ -15,10 +15,11 @@ interface UserDetailsDialogProps {
   open: boolean;
   onClose: () => void;
   user: UserWithRoles | null;
+  showSuperuser: boolean;
 }
 
 const UserDetailsDialog: React.FC<UserDetailsDialogProps> = React.memo(
-  ({ open, onClose, user }) => {
+  ({ open, onClose, user, showSuperuser }) => {
     return (
       <Dialog open={open} onClose={onClose} maxWidth="md" fullWidth>
         <DialogTitle>User Details</DialogTitle>
@@ -38,12 +39,23 @@ const UserDetailsDialog: React.FC<UserDetailsDialogProps> = React.memo(
                 </Typography>
               </Box>
 
-              <Box sx={{ mb: 2 }}>
-                <Typography variant="body2" color="text.secondary">
-                  Superuser
-                </Typography>
-                <Typography>{user.is_superuser ? "Yes" : "No"}</Typography>
-              </Box>
+              {showSuperuser && (
+                <Box sx={{ mb: 2 }}>
+                  <Typography variant="body2" color="text.secondary">
+                    Superuser
+                  </Typography>
+                  <Typography>{user.is_superuser ? "Yes" : "No"}</Typography>
+                </Box>
+              )}
+
+              {user.is_root && (
+                <Box sx={{ mb: 2 }}>
+                  <Chip label="Account root" color="warning" size="small" />
+                  <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
+                    Created this account. Can't be removed, deactivated, deleted or lose the owner role.
+                  </Typography>
+                </Box>
+              )}
 
               <Box sx={{ mb: 2 }}>
                 <Typography variant="body2" color="text.secondary">

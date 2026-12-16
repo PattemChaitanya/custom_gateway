@@ -1,29 +1,49 @@
-from app.metrics.prometheus import metrics_endpoint
-from app.api.admin import router as admin_router
-from app.api.authorizers import router as authorizers_router
-from app.api.connectors import router as connectors_router
-from app.api.keys import router as keys_router
-from app.api.secrets import router as secrets_router
-from app.authorizers.middleware import register_authorization_middleware
-from app.rate_limiter.middleware import register_rate_limit_middleware
-from app.metrics.middleware import register_metrics_middleware
-from app.validation.middleware import register_validation_middleware
-from fastapi import FastAPI
-from contextlib import asynccontextmanager
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from fastapi import Request
-from app.api import user
-from app.api.auth import auth_router
-from app.api.apis import router as apis_router
-from .logging_config import configure_logging, get_logger
-from app.middleware.request_logging import register_request_logging
+from app.load_balancer.pool import BackendPoolManager
+from app.load_balancer.health import HealthChecker
+from app.control_plane.runtime import restore_state, run_control_loop, snapshot_state
 from app.db import get_db_manager
+from app.middleware.request_id import register_request_id_middleware
+from app.middleware.request_logging import register_request_logging
+from app.api.apis import router as apis_router
+from app.api.auth import auth_router
+from app.api import user
+from fastapi import Request
+from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from contextlib import asynccontextmanager
+from app.db.connector import get_db
+from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import FastAPI, Depends
+from app.validation.middleware import register_validation_middleware
+from app.metrics.middleware import register_metrics_middleware
+from app.rate_limiter.middleware import register_rate_limit_middleware
+from app.authorizers.middleware import register_authorization_middleware
+from app.middleware.audit import register_audit_middleware
+from app.gateway.router import router as gateway_router
+from app.api.secrets import router as secrets_router
+from app.api.keys import router as keys_router
+from app.api.connectors import router as connectors_router
+from app.api.authorizers import router as authorizers_router
+from app.api.admin import router as admin_router
+from app.api.audit_logs import router as audit_logs_router
+from app.api.mini_cloud import router as mini_cloud_router
+from app.api.accounts import router as accounts_router
+from app.api.internal import router as internal_router
+from app.api.instances import router as instances_router
+from app.api.gateway_routes import router as gateway_routes_router
+from app.api.request_logs import router as request_logs_router
+from app.gateway.expiry_scheduler import start_expiry_scheduler, stop_expiry_scheduler
+from app.storage.tiered_store import get_store
+import asyncio
+import os
+from app.metrics.prometheus import metrics_endpoint
+from .logging_config import configure_logging, get_logger
 
-# structured logging
+# Configure logging before importing modules that may emit startup logs.
 configure_logging(level="INFO")
 logger = get_logger("gateway")
 logger.info("Server starting")
+
 
 DEFAULT_ENVIRONMENTS = [
     {"name": "Production", "slug": "production",
@@ -37,12 +57,12 @@ DEFAULT_ENVIRONMENTS = [
 ]
 
 
-async def _seed_default_environments(db_manager):
+async def _seed_default_environments():
     """Seed default environments if the table is empty."""
     from app.db.models import Environment
     from sqlalchemy import select
 
-    async for db in db_manager.get_db():
+    async for db in get_db():
         try:
             result = await db.execute(select(Environment))
             if result.scalars().first() is not None:
@@ -72,10 +92,25 @@ async def lifespan(app: FastAPI):
     """
     # Initialize database manager
     db_manager = get_db_manager()
+    control_loop_stop_event = asyncio.Event()
+    audit_retention_stop_event = asyncio.Event()
+    control_loop_task = None
+    audit_retention_task = None
+    health_checker = None
+    hc_session = None
 
     try:
+        # Validate required secrets at startup — fail fast rather than silently
+        # using insecure defaults that could reach production.
+        _required_env = ["SECRET_KEY"]
+        _missing = [v for v in _required_env if not os.getenv(v)]
+        if _missing:
+            raise RuntimeError(
+                f"Missing required environment variables: {', '.join(_missing)}. "
+                "Set them in your .env file before starting the server."
+            )
+
         # Determine echo_sql from environment
-        import os
         echo_sql = os.getenv("SQL_ECHO", "False").lower() in (
             "1", "true", "yes")
 
@@ -98,9 +133,78 @@ async def lifespan(app: FastAPI):
 
         # Seed default environments
         try:
-            await _seed_default_environments(db_manager)
+            await _seed_default_environments()
         except Exception as seed_err:
             logger.warning(f"Failed to seed default environments: {seed_err}")
+
+        # Seed default RBAC roles (admin/developer/editor/viewer). Without
+        # them every non-superuser has no permissions at all and gets 403s.
+        try:
+            from app.authorizers.init import ensure_rbac_initialized
+            async for db in get_db():
+                await ensure_rbac_initialized(db)
+                break
+        except Exception as rbac_err:
+            logger.warning(f"Failed to initialize RBAC roles: {rbac_err}")
+
+        # Restore persisted control-plane state when available.
+        try:
+            restore_info = restore_state()
+            logger.info(f"Mini-cloud control-plane restore: {restore_info}")
+        except Exception as restore_err:
+            logger.warning(
+                f"Failed to restore mini-cloud control-plane state: {restore_err}")
+
+        # Start periodic mini-cloud control loop.
+        try:
+            interval = float(os.getenv("CONTROL_LOOP_INTERVAL_SECONDS", "5"))
+            control_loop_task = asyncio.create_task(
+                run_control_loop(control_loop_stop_event,
+                                 interval_seconds=interval)
+            )
+            logger.info(
+                f"Mini-cloud control loop started (interval={interval}s)")
+        except Exception as ctrl_err:
+            logger.warning(
+                f"Failed to start mini-cloud control loop: {ctrl_err}")
+
+        # Start audit log retention loop.
+        try:
+            from app.api.audit_logs import run_audit_log_retention_loop
+            audit_retention_task = asyncio.create_task(
+                run_audit_log_retention_loop(
+                    get_db, audit_retention_stop_event
+                )
+            )
+            logger.info("Audit log retention loop started")
+        except Exception as retention_err:
+            logger.warning(f"Failed to start audit log retention loop: {retention_err}")
+
+        # Start instance expiry scheduler.
+        try:
+            start_expiry_scheduler(get_db)
+        except Exception as sched_err:
+            logger.warning(f"Failed to start instance expiry scheduler: {sched_err}")
+
+        # Open tiered storage and start L2→L3 sync job.
+        try:
+            store = get_store()
+            await store.open()
+            store.start_sync_job()
+            logger.info("TieredStore opened and sync job started")
+        except Exception as store_err:
+            logger.warning(f"TieredStore init failed (non-fatal): {store_err}")
+
+        # Start periodic backend health checks (PostgreSQL mode only).
+        try:
+            if db_manager.is_using_primary and db_manager.session_factory:
+                hc_session = db_manager.session_factory()
+                pool_manager = BackendPoolManager(hc_session)
+                health_checker = HealthChecker(pool_manager)
+                await health_checker.start_health_checks()
+                logger.info("Backend pool health checker started")
+        except Exception as hc_err:
+            logger.warning(f"Health checker not started: {hc_err}")
 
     except Exception as e:
         logger.error(f"Failed to initialize database: {e}", exc_info=True)
@@ -119,6 +223,28 @@ async def lifespan(app: FastAPI):
     # Cleanup on shutdown
     logger.info("Shutting down application")
     try:
+        await get_store().close()
+        stop_expiry_scheduler()
+        if health_checker:
+            await health_checker.stop_health_checks()
+        if hc_session:
+            await hc_session.close()
+        audit_retention_stop_event.set()
+        if audit_retention_task:
+            audit_retention_task.cancel()
+            try:
+                await audit_retention_task
+            except asyncio.CancelledError:
+                pass
+        control_loop_stop_event.set()
+        if control_loop_task:
+            control_loop_task.cancel()
+            try:
+                await control_loop_task
+            except asyncio.CancelledError:
+                pass
+        snapshot_info = snapshot_state()
+        logger.info(f"Mini-cloud control-plane snapshot: {snapshot_info}")
         await db_manager.shutdown()
         logger.info("Database connections closed gracefully")
     except Exception as e:
@@ -138,11 +264,13 @@ app = FastAPI(
 # Access-Control-Allow-* headers — even on error responses.)
 
 register_request_logging(app)  # Request logging with header redaction
+register_request_id_middleware(app)  # Request ID propagation for tracing
 register_validation_middleware(
     app, max_body_size=10*1024*1024)  # Input validation
 register_metrics_middleware(app)  # Metrics collection
 register_rate_limit_middleware(
     app, global_limit=1000, global_window=60)  # Rate limiting
+register_audit_middleware(app)  # Centralized audit logging (runs after auth)
 register_authorization_middleware(app)  # Authorization
 
 # CORS — added last so it is the outermost middleware
@@ -166,6 +294,17 @@ app.include_router(connectors_router)
 app.include_router(secrets_router)
 app.include_router(authorizers_router)
 app.include_router(admin_router)
+app.include_router(audit_logs_router)
+app.include_router(mini_cloud_router)
+app.include_router(accounts_router)
+app.include_router(instances_router)
+app.include_router(gateway_routes_router)
+app.include_router(request_logs_router)
+app.include_router(internal_router)
+
+# Gateway proxy — data plane: /gw/{api_id}/{path}
+# Must be registered AFTER management routers so /apis, /api/keys, etc. are not shadowed.
+app.include_router(gateway_router)
 
 # Metrics endpoint
 
@@ -174,6 +313,14 @@ app.include_router(admin_router)
 async def metrics():
     """Prometheus metrics endpoint."""
     return metrics_endpoint()
+
+
+@app.get("/metrics/summary", tags=["metrics"])
+async def metrics_summary(db: AsyncSession = Depends(get_db)):
+    """Aggregated request metrics for the last 7 days (Dashboard chart source)."""
+    from app.metrics.storage import MetricsStorage
+    storage = MetricsStorage(db)
+    return await storage.get_metrics_summary()
 
 
 # Ensure error responses include CORS headers when raised (some errors can bypass
@@ -214,6 +361,7 @@ async def health_check():
     Returns:
         dict: Health status including database connection information
     """
+    from app.gateway.proxy import get_circuit_status
     db_manager = get_db_manager()
     db_health = await db_manager.health_check()
     conn_info = db_manager.get_connection_info()
@@ -228,7 +376,8 @@ async def health_check():
             "message": db_health["message"],
             "using_primary": conn_info["is_using_primary"],
             "using_sqlite": conn_info["is_using_sqlite"],
-        }
+        },
+        "circuit_breakers": get_circuit_status(),
     }
 
 

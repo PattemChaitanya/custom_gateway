@@ -1,263 +1,53 @@
-# Database Refactoring - Migration Summary
+# Database Layer
 
-## 🎯 Overview
+How the backend connects to its database, what happens when the database is down, the tiered store for hot gateway data, and the migration history.
 
-The database connection system has been completely refactored and optimized to follow a **Primary/Fallback** strategy with AWS PostgreSQL as primary and in-memory storage as automatic fallback.
+Diagrams: [database-architecture-diagram.md](database-architecture-diagram.md). Module internals: `backend/app/db/README.md` and `backend/app/db/FALLBACK_GUIDE.md`.
 
-## ✨ Key Improvements
+---
 
-### 1. **Clean Architecture**
-- **Single Responsibility**: Each module has a clear, focused purpose
-- **Separation of Concerns**: Database logic separated from business logic
-- **Dependency Injection**: Ready for FastAPI's Depends system
+## 1. Connection fallback: PostgreSQL → SQLite → in-memory
 
-### 2. **Professional Connection Management**
-- **Connection Pooling**: Optimized pool configuration with pre-ping validation
-- **Health Checks**: Built-in health monitoring and diagnostics
-- **Automatic Fallback**: Graceful degradation to in-memory storage
-- **SSL/TLS Support**: Secure connections to AWS RDS with certificate validation
+`DatabaseManager` (`app/db/db_manager.py`, a singleton) is initialized in the FastAPI lifespan with a 15-second overall timeout. It tries each tier in order and stays on the first that works.
 
-### 3. **Robust Error Handling**
-- **Comprehensive Logging**: Detailed logs at every step
-- **Graceful Degradation**: No crashes when database unavailable
-- **Connection Validation**: Pre-flight checks before engine creation
-- **Retry-Ready**: Architecture supports future retry mechanisms
+| Tier | When | Notes |
+|---|---|---|
+| **PostgreSQL** (primary) | A URL is configured and answers a validation query within 3 s | `asyncpg`, pool size 5, overflow 10, `pre_ping`, recycle 1 h, optional TLS |
+| **SQLite** (secondary) | PostgreSQL unavailable or not configured | File at `SQLITE_DB_PATH` (default `gateway.db`). A custom session that mimics `AsyncSession` |
+| **In-memory** (last resort) | Both above failed | Nothing survives a restart |
 
-### 4. **Enhanced Developer Experience**
-- **Type Safety**: Proper type hints throughout
-- **Clear Documentation**: Comprehensive inline and external docs
-- **Backward Compatibility**: Legacy code continues to work
-- **Health Endpoint**: Easy monitoring and debugging
+### Where the PostgreSQL URL comes from
 
-## 📁 New File Structure
+`progress_sql.get_database_url_from_env()`, first match wins:
 
-```
-backend/app/db/
-├── db_manager.py          # NEW: Core DatabaseManager (primary interface)
-├── progress_sql.py        # REFACTORED: Clean utility functions
-├── inmemory.py           # ENHANCED: Better interface compatibility
-├── connector.py          # REFACTORED: Backward compatibility layer
-├── models.py             # UNCHANGED: SQLAlchemy models
-├── __init__.py           # UPDATED: Clean exports
-└── README.md             # NEW: Comprehensive documentation
-```
+1. `DATABASE_URL`
+2. AWS Secrets Manager: `AWS_DB_SECRET` or `AWS_SECRET_NAME` (+ `AWS_REGION`)
+3. Parts: `AWS_DB_HOST`, `AWS_DB_PORT`, `AWS_DB_NAME`, `AWS_DB_USER`, `AWS_DB_PASSWORD`
 
-## 🔄 What Changed
+TLS: `AWS_REQUIRE_SSL`, `AWS_SSLROOTCERT`, `AWS_DB_SSL_FILE_PATH`. To reach a private RDS from a laptop, see `backend/SSH_TUNNEL_SETUP.md`.
 
-### `db_manager.py` (NEW)
-**Purpose**: Professional database connection manager
+### Using it
 
-**Key Features**:
-- Singleton pattern for global state management
-- Async initialization with proper lifecycle management
-- Connection pooling with optimized settings
-- Health check functionality
-- Automatic fallback to in-memory storage
-- SSL/TLS certificate handling
-
-**Main Components**:
 ```python
-class DatabaseManager:
-    - initialize()           # Initialize connections
-    - get_session()         # Get database session
-    - health_check()        # Check connection health
-    - reinitialize()        # Reconnect after failure
-    - shutdown()            # Clean shutdown
-    - get_connection_info() # Get status info
+from app.db.connector import get_db      # or: from app.db import get_db
+
+@router.get("/things")
+async def list_things(db: AsyncSession = Depends(get_db)):
+    ...
 ```
 
-### `progress_sql.py` (REFACTORED)
-**Purpose**: Clean utility functions for PostgreSQL connections
+`get_db` yields whichever session the active tier provides. Code that must behave differently on the fallbacks can check `getattr(db, "in_memory", False)`; `app.db.session_utils.resolve_session` normalises session objects for managers like `RBACManager`.
 
-**Improvements**:
-- Clear function names and purposes
-- Better error handling and logging
-- Async validation support
-- Comprehensive docstrings
-- Separated concerns (building URLs vs validating)
+### What only works on PostgreSQL
 
-**Key Functions**:
-```python
-build_aws_database_url()           # Build URL from AWS_* env vars
-build_database_url_from_secret()   # Get credentials from Secrets Manager
-validate_postgres_connection()      # Async connection validation
-get_database_url_from_env()        # Get URL with priority fallback
-```
+- backend-pool health checks (started only when `is_using_primary`);
+- the partitioned `request_logs` table (plain table elsewhere);
+- the `pg_trgm` name-search index from migration 0013 (search itself works on every tier).
 
-### `inmemory.py` (ENHANCED)
-**Purpose**: Improved in-memory fallback storage
+### Health
 
-**Improvements**:
-- Better SQLAlchemy interface compatibility
-- No-op transaction methods (commit, rollback, refresh)
-- Logging for all operations
-- Statistics and monitoring
-- Extended CRUD operations
+`GET /health`:
 
-**New Methods**:
-```python
-commit()           # No-op for compatibility
-rollback()         # No-op for compatibility
-refresh()          # No-op for compatibility
-add()              # No-op for compatibility
-delete()           # Generic delete
-clear_all()        # Clear all data
-get_stats()        # Get usage statistics
-```
-
-### `connector.py` (REFACTORED)
-**Purpose**: Backward compatibility layer
-
-**Status**: Maintained for legacy code, deprecated for new code
-
-**Changes**:
-- Now uses DatabaseManager internally
-- Module-level variables synced with DatabaseManager
-- All functions preserved for backward compatibility
-- Deprecation warnings added for legacy functions
-
-### `__init__.py` (UPDATED)
-**Purpose**: Clean package exports
-
-**Changes**:
-- Exports new DatabaseManager components
-- Maintains legacy exports for compatibility
-- Clear separation between new and legacy APIs
-
-## 🚀 Connection Priority
-
-The system attempts connections in this **exact order**:
-
-```
-1. DATABASE_URL environment variable (explicit)
-   ↓
-2. AWS Secrets Manager (AWS_DB_SECRET or AWS_SECRET_NAME)
-   ↓
-3. AWS Environment Variables (AWS_DB_HOST, AWS_DB_NAME, etc.)
-   ↓
-4. In-Memory Storage (automatic fallback)
-```
-
-## 📝 Code Changes Required
-
-### For New Code (RECOMMENDED)
-
-**Old Pattern:**
-```python
-from app.db.connector import get_db
-
-@app.get("/apis")
-async def list_apis(db = Depends(get_db)):
-    return await crud.list_apis(db)
-```
-
-**New Pattern (Same!):**
-```python
-from app.db import get_db
-
-@app.get("/apis")
-async def list_apis(db = Depends(get_db)):
-    return await crud.list_apis(db)
-```
-
-The `get_db()` function works the same way - no code changes needed!
-
-### For Application Startup
-
-**Old Pattern (main.py):**
-```python
-from app.db.connector import init_engine_from_aws_env, init_db
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    try:
-        init_engine_from_aws_env()
-        await init_db()
-    except RuntimeError as e:
-        logger.warning(f"DB init failed: {e}")
-    yield
-```
-
-**New Pattern (main.py):**
-```python
-from app.db import get_db_manager
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    db_manager = get_db_manager()
-    await db_manager.initialize(echo_sql=False)
-    
-    health = await db_manager.health_check()
-    logger.info(f"Database: {health['message']}")
-    
-    yield
-    
-    await db_manager.shutdown()
-```
-
-### For Tests
-
-**Old Pattern (conftest.py):**
-```python
-# Database URL set via environment
-# No explicit initialization
-```
-
-**New Pattern (conftest.py):**
-```python
-@pytest.fixture(scope="session")
-def initialize_db_manager(apply_migrations, event_loop):
-    from app.db import get_db_manager
-    
-    db_manager = get_db_manager()
-    event_loop.run_until_complete(db_manager.initialize())
-    
-    yield
-    
-    event_loop.run_until_complete(db_manager.shutdown())
-```
-
-## 🔧 Configuration
-
-### Environment Variables
-
-**PostgreSQL (Primary):**
-```bash
-# Option 1: Direct URL
-DATABASE_URL=postgresql+asyncpg://user:pass@host:5432/dbname
-
-# Option 2: AWS Environment Variables
-AWS_DB_HOST=mydb.us-east-1.rds.amazonaws.com
-AWS_DB_NAME=gateway_db
-AWS_DB_USER=admin
-AWS_DB_PASSWORD=secretpassword
-AWS_DB_PORT=5432
-
-# Option 3: AWS Secrets Manager
-AWS_DB_SECRET=my-db-credentials
-AWS_REGION=us-east-1
-```
-
-**SSL Configuration:**
-```bash
-AWS_REQUIRE_SSL=true
-AWS_SSLROOTCERT=/path/to/rds-ca-cert.pem
-```
-
-**Debugging:**
-```bash
-SQL_ECHO=true  # Echo all SQL statements
-```
-
-## 📊 Monitoring
-
-### Health Check Endpoint
-
-```bash
-curl http://localhost:8000/health
-```
-
-**Response (Healthy PostgreSQL):**
 ```json
 {
   "status": "healthy",
@@ -267,104 +57,94 @@ curl http://localhost:8000/health
     "status": "healthy",
     "type": "postgresql",
     "message": "Primary database connection is healthy",
-    "using_primary": true
-  }
+    "using_primary": true,
+    "using_sqlite": false
+  },
+  "circuit_breakers": { }
 }
 ```
 
-**Response (In-Memory Fallback):**
-```json
-{
-  "status": "healthy",
-  "service": "Gateway Management API",
-  "version": "1.0.0",
-  "database": {
-    "status": "degraded",
-    "type": "in-memory",
-    "message": "Using fallback in-memory storage",
-    "using_primary": false
-  }
-}
+| `database.type` | `database.status` |
+|---|---|
+| `postgresql` | `healthy`; `degraded` if the test query fails; `unhealthy` on error |
+| `sqlite` | `healthy` when connected, else `degraded` |
+| `in-memory` | always `degraded` |
+
+---
+
+## 2. Tiered store for hot gateway data
+
+Separate from the main database, `app/storage/tiered_store.py` keeps small, hot entities (instances, routes, API keys) available even when PostgreSQL is not.
+
+| Tier | Backend | Used for |
+|---|---|---|
+| L1 | In-process dict (`memory_store.py`) | Every read and write |
+| L2 | SQLite (`sqlite_store.py`, `TIERED_SQLITE_PATH`, default `tiered_store.db`) | Survives restarts while PostgreSQL is down |
+| L3 | PostgreSQL (`postgres_store.py`) | System of record |
+
+- **Writes** go through to every available tier.
+- **Reads** waterfall L1 → L2 → L3, warming the faster tiers on a hit.
+- **Sync job**: every `TIERED_SYNC_INTERVAL_S` (60 s) it checks whether L3 is back, drains L2 into it and clears L2.
+- Opened in the lifespan; failure there is logged and non-fatal.
+
+The gateway runtime mirrors this idea in Node: an in-memory route table backed by a local SQLite file (`SQLITE_PATH`) so it can boot without the control plane.
+
+---
+
+## 3. Schema and migrations
+
+Models live in `app/db/models.py`. Schema changes go through Alembic only (`backend/alembic/versions/`).
+
+```bash
+cd backend
+alembic upgrade head          # apply
+alembic current               # where am I
+alembic revision -m "add widgets"   # then edit the new file; name it 0015_…
 ```
 
-### Programmatic Health Checks
+| Revision | Change |
+|---|---|
+| 0001 | `users` |
+| 0002 | `users.roles` (legacy comma list) |
+| 0003 | `apis`, `schemas`, `auth_policies`, `rate_limits`, `connectors`, `environments`, `api_keys`, `module_metadata` |
+| 0004 | `secrets`, `audit_logs`, `metrics`, `backend_pools`, `permissions`, `roles`, `user_roles`, `module_scripts` |
+| 0005 | Fix user boolean defaults |
+| 0006 | `api_deployments` |
+| 0007 | Rate-limit algorithm column |
+| 0008 | **Accounts**: `accounts` table; `account_id` on users, APIs, keys, environments, secrets, audit logs, metrics; per-account unique secret names and environment slugs |
+| 0009 | `instances`: one runtime container per account, `expires_at` |
+| 0010 | `gateway_routes` |
+| 0011 | `request_logs`, range-partitioned on PostgreSQL |
+| 0012 | `connectors.account_id` (backfilled from the connector's API) |
+| 0013 | `apis.methods` + search indexes (trigram on name) |
+| 0014 | `roles.account_id`, `permissions.account_id` (custom roles; names unique per account), `accounts.owner_user_id` (backfilled from the earliest `owner`) |
 
-```python
-from app.db import get_db_manager
+### Main tables
 
-# Get database manager
-db_manager = get_db_manager()
+| Area | Tables |
+|---|---|
+| Tenancy | `accounts` |
+| Identity | `users`, `refresh_tokens`, `otps`, `roles`, `permissions`, `user_roles` |
+| APIs | `apis`, `api_deployments`, `schemas`, `auth_policies`, `rate_limits`, `environments`, `connectors`, `api_keys`, `secrets` |
+| Load balancing | `backend_pools`, `load_balancers`, `backends` |
+| Runtime | `instances`, `gateway_routes`, `request_logs` |
+| Observability | `audit_logs`, `metrics` |
+| Modules | `module_metadata`, `module_scripts` |
 
-# Perform health check
-health = await db_manager.health_check()
-print(f"Status: {health['status']}")
-print(f"Database: {health['database']}")
-print(f"Message: {health['message']}")
+`ondelete` policy: data an account owns (`apis`, `api_keys`, `secrets`, `environments`, `connectors`, custom `roles`/`permissions`, `gateway_routes`, `instances`) is `CASCADE`; history (`users`, `audit_logs`, `metrics`) is `SET NULL`.
 
-# Get connection information
-info = db_manager.get_connection_info()
-print(f"Using Primary: {info['is_using_primary']}")
-print(f"Database Type: {info['database_type']}")
-```
+### Startup seeding
 
-## ✅ Testing Results
+Not migrations, but run on every start and idempotent:
+- four shared environments (Production, Staging, Testing, Development) when the table is empty;
+- the default permissions and roles from `app/authorizers/init.py`.
 
-All tests pass successfully:
-- ✅ API CRUD tests (backward compatibility)
-- ✅ Connection priority tests
-- ✅ In-memory database operations
-- ✅ Health check functionality
-- ✅ Session acquisition
-- ✅ Reinitialization
+---
 
-## 🎓 Best Practices
+## Rules for new code
 
-1. **Always use `Depends(get_db)`** in FastAPI endpoints
-2. **Check database type** in CRUD: `getattr(db, "in_memory", False)`
-3. **Monitor health endpoint** to detect fallback scenarios
-4. **Use connection pooling** settings appropriate for your load
-5. **Enable SSL in production** with proper certificates
-6. **Store credentials in Secrets Manager** for production
-7. **Set `SQL_ECHO=false`** in production
-8. **Log database initialization** to track connection status
-
-## 🔮 Future Enhancements
-
-Possible improvements for the future:
-- [ ] Read replica support for scaling
-- [ ] Automatic reconnection with exponential backoff
-- [ ] Connection metrics and Prometheus export
-- [ ] Query performance monitoring
-- [ ] Multi-database support (sharding)
-- [ ] Redis caching layer
-- [ ] Circuit breaker pattern
-
-## 📚 Documentation
-
-Comprehensive documentation available in:
-- **[backend/app/db/README.md](./backend/app/db/README.md)**: Full technical documentation
-- **This file**: Migration summary and quick reference
-- **Code comments**: Inline documentation in all modules
-
-## 🏆 Benefits Achieved
-
-✅ **Robustness**: Automatic fallback prevents crashes  
-✅ **Performance**: Optimized connection pooling  
-✅ **Security**: SSL/TLS support with certificate validation  
-✅ **Maintainability**: Clean, documented, testable code  
-✅ **Observability**: Health checks and detailed logging  
-✅ **Flexibility**: Easy to extend and modify  
-✅ **Professional**: Production-ready architecture  
-
-## 🎉 Summary
-
-The database connection system has been transformed from a basic implementation into a **production-ready, professional-grade** solution that:
-
-- ✅ Follows AWS PostgreSQL → In-memory priority
-- ✅ Handles failures gracefully
-- ✅ Provides comprehensive monitoring
-- ✅ Maintains backward compatibility
-- ✅ Uses industry best practices
-- ✅ Is fully documented and tested
-
-**The system is ready for production deployment!**
+1. Always `Depends(get_db)`; never build engines yourself.
+2. New tables and columns need a migration; don't rely on `create_all`.
+3. Tenant-owned tables get `account_id` with the right `ondelete`; see [multi-tenancy-and-accounts.md](multi-tenancy-and-accounts.md).
+4. Migrations target PostgreSQL. 0011 branches on the dialect; 0012 and 0013 use PostgreSQL-only SQL (`UPDATE … FROM`, `pg_trgm`), so run `alembic upgrade head` against PostgreSQL. New migrations should branch on `op.get_bind().dialect.name` when they use PostgreSQL-only features.
+5. Keep `SQL_ECHO=false` outside debugging.

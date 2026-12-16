@@ -30,7 +30,7 @@ class RoundRobinLoadBalancer:
     """Round-robin load balancing algorithm."""
     
     def __init__(self, backends: List[Dict[str, Any]]):
-        self.backends = [Backend(b["url"], b.get("weight", 1)) for b in backends]
+        self.backends = [Backend(b["url"], b.get("weight", 1), b.get("healthy", True) is not False) for b in backends]
         self.current_index = 0
     
     def select_backend(self) -> Optional[Backend]:
@@ -64,7 +64,7 @@ class LeastConnectionsLoadBalancer:
     """Least connections load balancing algorithm."""
     
     def __init__(self, backends: List[Dict[str, Any]]):
-        self.backends = [Backend(b["url"], b.get("weight", 1)) for b in backends]
+        self.backends = [Backend(b["url"], b.get("weight", 1), b.get("healthy", True) is not False) for b in backends]
     
     def select_backend(self) -> Optional[Backend]:
         """Select backend with least active connections."""
@@ -100,7 +100,7 @@ class WeightedLoadBalancer:
     """Weighted load balancing algorithm."""
     
     def __init__(self, backends: List[Dict[str, Any]]):
-        self.backends = [Backend(b["url"], b.get("weight", 1)) for b in backends]
+        self.backends = [Backend(b["url"], b.get("weight", 1), b.get("healthy", True) is not False) for b in backends]
     
     def select_backend(self) -> Optional[Backend]:
         """Select backend based on weights."""

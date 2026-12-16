@@ -44,14 +44,31 @@ export const getCurrentUserInfo = me;
 export async function register(
   email: string,
   password: string,
-  meta?: { firstName?: string; lastName?: string },
+  meta?: {
+    firstName?: string;
+    lastName?: string;
+    /** Create a new account with this user as its root (owner). */
+    createAccount?: boolean;
+    accountName?: string;
+  },
 ) {
   const body: any = { email, password };
   if (meta) {
     if (meta.firstName) body.first_name = meta.firstName;
     if (meta.lastName) body.last_name = meta.lastName;
+    body.create_account = !!meta.createAccount;
+    if (meta.createAccount && meta.accountName) body.account_name = meta.accountName;
   }
   const resp = await api.post(`/auth/register`, body);
+  return resp.data;
+}
+
+/** Whether an email can still be used to sign up (server is rate limited). */
+export async function checkEmailAvailable(
+  email: string,
+  signal?: AbortSignal,
+): Promise<{ valid: boolean; available: boolean }> {
+  const resp = await api.get(`/auth/email-available`, { params: { email }, signal });
   return resp.data;
 }
 

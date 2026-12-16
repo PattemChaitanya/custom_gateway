@@ -1,346 +1,414 @@
-# Gateway Management System 🚀
+# FlowGate — Self-Hosted API Gateway Management Platform
 
-An enterprise-grade API Gateway Management System with comprehensive security, monitoring, and connectivity features.
+Each tenant account gets an isolated Docker gateway instance with a 48-hour TTL.
+The control plane manages provisioning, routing, auth policies, rate limits, secrets,
+audit logs, and live metrics.
 
-## ✨ Features
-
-✅ **Input Validation & Sanitization** - XSS/SQL injection prevention  
-✅ **Enhanced API Keys** - Hashing, expiration, usage tracking  
-✅ **Secure Secret Management** - Encrypted storage with Fernet  
-✅ **Centralized Logging** - 30-day retention with audit trail  
-✅ **Metrics & Monitoring** - Prometheus integration with latency tracking  
-✅ **Rate Limiting** - Multiple algorithms (fixed window, sliding window, token bucket)  
-✅ **Load Balancing** - Round-robin, least connections, weighted distribution  
-✅ **CRUD Connectors** - PostgreSQL, MongoDB, Redis, Kafka, S3, Azure Blob  
-✅ **Authorization** - RBAC + ABAC with policy engine  
-✅ **Module System** - Script management and execution framework  
+> "A cloud built on one machine can still teach the same lessons as a cloud built on ten thousand."
 
 ---
 
-## 📚 Documentation
+## Architecture
 
-- **[IMPLEMENTATION_SUMMARY.md](IMPLEMENTATION_SUMMARY.md)** - Complete feature documentation
-- **[backend/SETUP.md](backend/SETUP.md)** - Quick setup guide
-- **[backend/API_REFERENCE.md](backend/API_REFERENCE.md)** - API endpoint reference
-- **[backend/DEPLOYMENT.md](backend/DEPLOYMENT.md)** - Production deployment guide
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│                         FlowGate Platform                            │
+│                                                                      │
+│  ┌────────────┐   HTTP/REST    ┌─────────────────────────────────┐  │
+│  │  React UI  │ ─────────────▶│        Control Plane            │  │
+│  │  :5173     │               │       FastAPI  :8000             │  │
+│  └────────────┘               │                                  │  │
+│                               │  /apis  /api-keys  /secrets      │  │
+│  ┌────────────┐               │  /audit-logs  /metrics           │  │
+│  │  API       │               │  /gw/{slug}/{api_id}/{path}      │  │
+│  │  Consumer  │               │                                  │  │
+│  └──────┬─────┘               │  ┌──────────┐  ┌─────────────┐  │  │
+│         │                     │  │PostgreSQL│  │    Redis    │  │  │
+│         │                     │  │  :5432   │  │    :6379    │  │  │
+│         │                     │  └──────────┘  └─────────────┘  │  │
+│         │                     │  ┌──────────────────────────┐   │  │
+│         │                     │  │  Docker SDK              │   │  │
+│         │                     │  │  (/var/run/docker.sock)  │   │  │
+│         │                     └──┴──────────┬───────────────┘   │  │
+│         │                                   │ provision / reap   │  │
+│         │              flowgate_net         ▼                    │  │
+│         │    ┌─────────────────────────────────────────────┐    │  │
+│         └───▶│  gateway-{account_id}  (Node.js :5xxx)      │    │  │
+│  X-API-Key  │  sanitize → apiKey → rateLimit → proxy       │    │  │
+│             │  L1 Map → L2 SQLite  │  48h self-destruct     │    │  │
+│             └─────────────────────────────────────────────┘    │  │
+└──────────────────────────────────────────────────────────────────────┘
+
+Control plane 9-step proxy pipeline (Python gateway):
+  1. Resolve API        4. Auth (apiKey/JWT/OAuth2)   7. Schema validation
+  2. Lifecycle guard    5. Per-key rate limit (Redis)  8. Upstream proxy
+  3. Target resolution  6. Secret injection            9. Tracing headers
+
+Tiered storage — Python: L1 dict → L2 aiosqlite → L3 PostgreSQL
+Tiered storage — Node:   L1 Map  → L2 better-sqlite3
+```
 
 ---
 
-## 🚀 Quick Start
+## Quick Start (Docker Compose)
 
-### Prerequisites
-- Python 3.13+
-- PostgreSQL
-- Redis
+**Prerequisites:** Docker 24+, Docker Compose v2
 
-### Installation
+```bash
+# 1. Build the gateway-runtime image (required before first `up`)
+docker compose build gateway-runtime
 
-```powershell
-# Clone repository
-git clone https://github.com/PattemChaitanya/custom_gateway
-cd custom_gateway
+# 2. Start the full stack
+docker compose up -d
 
-# Create virtual environment
+# 3. Run database migrations
+docker compose exec backend python -m alembic -c alembic.ini upgrade head
+```
+
+| Service       | URL                         |
+|---------------|-----------------------------|
+| Frontend      | http://localhost:5173       |
+| Backend       | http://localhost:8000       |
+| API Docs      | http://localhost:8000/docs  |
+| Prometheus    | http://localhost:8000/metrics |
+| PostgreSQL    | localhost:5432              |
+| Redis         | localhost:6379              |
+
+Default superuser: `admin@example.com` / `changeme123`
+
+---
+
+## Manual Setup (development)
+
+```bash
+# Backend
+cd backend
 python -m venv .venv
-.venv\Scripts\Activate.ps1
-
-# Install dependencies
-cd backend
+source .venv/bin/activate           # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-
-# Configure environment
-cp .env.example .env
-# Edit .env with your configuration
-
-# Generate encryption keys
-python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-
-# Run migrations
-alembic upgrade head
-
-# Start server
-uvicorn app.main:app --reload
+cp .env.example .env                # edit SECRET_KEY at minimum
+python -m alembic -c alembic.ini upgrade head
+uvicorn app.main:app --reload --port 8000
 ```
-
-### Verify Installation
-
-```powershell
-# Run verification tests
-python scripts/verify_installation.py
-
-# Check health
-curl http://localhost:8000/health
-
-# View API docs
-# Open http://localhost:8000/docs
-```
-
----
-
-## 📂 Project Structure
 
 ```bash
-Gateway management/
-├── backend/                     # Python FastAPI backend
-│   ├── app/
-│   │   ├── api/                 # API endpoints
-│   │   │   ├── keys/           # API key management
-│   │   │   └── ...
-│   │   ├── authorizers/        # RBAC/ABAC authorization
-│   │   ├── connectors/         # Database/Queue/Storage connectors
-│   │   ├── load_balancer/      # Load balancing algorithms
-│   │   ├── logging/            # Audit logging
-│   │   ├── metrics/            # Prometheus metrics
-│   │   ├── rate_limiter/       # Rate limiting
-│   │   ├── security/           # API keys, secrets, encryption
-│   │   ├── validation/         # Input validation & sanitization
-│   │   └── db/                 # Database models
-│   ├── alembic/                # Database migrations
-│   ├── scripts/                # Utility scripts
-│   ├── tests/                  # Test suite
-│   ├── requirements.txt        # Python dependencies
-│   ├── SETUP.md               # Setup instructions
-│   ├── API_REFERENCE.md       # API documentation
-│   └── DEPLOYMENT.md          # Deployment guide
-│
-├── frontend/                   # React + TypeScript frontend
-│   ├── src/
-│   │   ├── components/        # UI components
-│   │   ├── pages/             # Page views
-│   │   ├── hooks/             # Custom hooks
-│   │   └── services/          # API clients
-│   ├── package.json           # Dependencies
-│   └── README.md              # Frontend docs
-│
-├── docs/                      # Documentation
-│   ├── database-architecture-diagram.md
-│   ├── database-refactoring.md
-│   ├── file-structure.md
-│   └── onboarding-developer.md
-│
-└── IMPLEMENTATION_SUMMARY.md  # Complete implementation guide
-```
-
----
-
-## 🎯 Key Technologies
-
-**Backend:**
-- FastAPI 0.109.1 - High-performance async framework
-- SQLAlchemy 2.0.46 - ORM with asyncpg for PostgreSQL
-- Redis 5.0.0 - Rate limiting and caching
-- Prometheus - Metrics collection
-- Cryptography 41.0.4 - Fernet encryption
-- Pydantic 2.12.4 - Request validation
-- Alembic - Database migrations
-
-**Frontend:**
-- React + TypeScript
-- Vite - Build tool
-- Material-UI - Component library
-
----
-
-## 🔒 Security Features
-
-- **API Keys**: SHA256 hashing with salt, expiration tracking
-- **Secrets**: Fernet encryption at rest
-- **Input Validation**: XSS/SQL injection prevention on all inputs
-- **Rate Limiting**: Redis-based distributed rate limiting
-- **Authorization**: RBAC and ABAC with policy engine
-- **Audit Logging**: All sensitive operations logged
-- **CORS**: Configurable cross-origin policies
-
----
-
-## 📊 Monitoring & Observability
-
-- **Prometheus Metrics**: Request rate, latency (p50/p90/p95/p99), errors
-- **Health Checks**: Database and Redis connection monitoring
-- **Audit Logs**: 30-day retention with automatic cleanup
-- **Structured Logging**: JSON-formatted logs with correlation IDs
-
----
-
-## 🔌 Connectors
-
-Pre-built connectors for:
-- **Databases**: PostgreSQL, MongoDB
-- **Queues**: Redis, Kafka.  
-- **Storage**: AWS S3, Azure Blob Storage 
-
-All connectors support:
-- Connection pooling
-- Health checks
-- Automatic reconnection
-- Configuration management
-
----
-
-## ⚖️ Load Balancing
-
-Multiple algorithms available:
-- **Round Robin**: Equal distribution
-- **Least Connections**: Send to least busy backend
-- **Weighted**: Distribute based on backend capacity
-
-Features:
-- Health checking
-- Automatic failover
-- Real-time backend status
-
----
-
-## 📈 Performance
-
-- **Async/Await**: Throughout for maximum concurrency
-- **Connection Pooling**: Database and Redis
-- **Indexed Queries**: All frequently accessed columns
-- **Redis Caching**: For rate limiting and frequently accessed data
-
----
-
-## 🧪 Testing
-
-```powershell
-# Run all tests
-cd backend
-pytest
-
-# Run with coverage
-pytest --cov=app --cov-report=html
-
-# Run verification script
-python scripts/verify_installation.py
-```
-
----
-
-## 🚀 Deployment
-
-See [backend/DEPLOYMENT.md](backend/DEPLOYMENT.md) for:
-- Production setup
-- Nginx reverse proxy configuration
-- SSL/TLS setup with Let's Encrypt
-- Systemd service configuration
-- Monitoring setup
-- Backup strategies
-- Security hardening
-
----
-
-## 📞 API Endpoints
-
-### Core Endpoints
-- `POST /keys` - Create API key
-- `GET /metrics` - Prometheus metrics
-- `GET /health` - Health check
-- `POST /connectors` - Create connector
-- `POST /backend-pools` - Create load balancer pool
-
-See [backend/API_REFERENCE.md](backend/API_REFERENCE.md) for complete API documentation.
-
----
-
-## 🤝 Contributing
-
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit changes (`git commit -m 'Add amazing feature'`)
-4. Push to branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
-
----
-
-## 🎉 Status
-
-✅ **Backend Implementation Complete** - All features implemented and tested  
-🔄 **Frontend Integration** - In progress  
-📝 **Documentation** - Complete  
-🚀 **Production Ready** - Yes (backend)
-
----
-
-## 💡 Next Steps
-
-1. ✅ Install dependencies: `pip install -r backend/requirements.txt`
-2. ✅ Configure environment: Edit `backend/.env`
-3. ✅ Run migrations: `alembic upgrade head`
-4. ✅ Verify installation: `python scripts/verify_installation.py`
-5. 🔄 Start backend: `uvicorn app.main:app --reload`
-6. 🔄 Build frontend UI for all features
-7. 🔄 Write comprehensive tests
-8. 🔄 Deploy to production
-
----
-
-**For detailed implementation information, see [IMPLEMENTATION_SUMMARY.md](IMPLEMENTATION_SUMMARY.md)**
-
-### 1. Prerequisites
-
-* **Python 3.10+** installed
-* **Node.js 18+** installed
-* **Docker & Docker Compose** installed
-* **PostgreSQL** (local or containerized)
-
-### 2. Clone the Repository
-
-```bash
-git clone https://github.com/PattemChaitanya/custom_gateway
-cd custom_gateway
-```
-
-### 3. Setup Backend
-
-```bash
-cd backend
-python -m venv venv
-source venv/bin/activate   # On Windows: venv\Scripts\activate
-pip install -r requirements.txt
-```
-
-Run backend locally:
-
-```bash
-python src/main.py
-```
-
-### 4. Setup Frontend
-
-```bash
+# Frontend (separate terminal)
 cd frontend
 npm install
-npm run dev
+npm run dev                         # http://localhost:5173
 ```
-
-Frontend will run on `http://localhost:5173` (or defined port).
-
-### 5. Run with Docker Compose
 
 ```bash
-docker-compose up --build
+# Gateway runtime — build once; instances are spawned by the backend automatically
+cd gateway-runtime
+npm install && npm run build
+# The backend provisions containers via Docker SDK — no need to run manually
 ```
 
-This spins up backend, frontend, and database containers.
+### Environment Variables
 
-### 6. Testing
+Copy `backend/.env.example` → `backend/.env`. Minimum required:
 
-* Backend tests: `pytest backend/tests`
-* Frontend tests: `npm run test`
-* Load testing: `locust -f tests/load_test.py`
+| Variable             | Description                              |
+|----------------------|------------------------------------------|
+| `SECRET_KEY`         | JWT signing + encryption key derivation  |
+| `REFRESH_TOKEN_SALT` | Refresh token HMAC salt                  |
+| `JWT_SECRET`         | Secret for gateway-issued JWT policies   |
+| `DATABASE_URL`       | Postgres (prod) or SQLite (dev)          |
 
-### 7. CI/CD
-
-* PR triggers GitHub Actions: lint, test, build
-* Merges auto-deploy to **staging**
-* Manual approval deploys to **production**
-
-### 8. Useful Commands
-
-* `scripts/setup.sh` → initial setup
-* `scripts/start-dev.sh` → run backend + frontend together
-* `scripts/lint.sh` → run linting across repo
+See [backend/.env.example](backend/.env.example) for the full reference with all optional vars.
 
 ---
 
-✅ This setup ensures backend + frontend live inside one monorepo with **clear boundaries, shared tooling, and smooth onboarding**.
+## API Reference — curl Examples
+
+All management endpoints require `Authorization: Bearer <token>`.
+Gateway proxy endpoints require `X-API-Key`.
+
+### Auth
+
+```bash
+# Register
+curl -s -X POST http://localhost:8000/auth/register \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"user@example.com","password":"Secret123!"}' | jq
+
+# Login — capture token
+TOKEN=$(curl -s -X POST http://localhost:8000/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"user@example.com","password":"Secret123!"}' \
+  | jq -r '.access_token')
+
+# Refresh
+curl -s -X POST http://localhost:8000/auth/refresh \
+  -H "Authorization: Bearer $TOKEN" | jq
+
+# Logout
+curl -s -X POST http://localhost:8000/auth/logout \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+### Accounts & Gateway Provisioning
+
+```bash
+# Create account — automatically provisions a Docker gateway instance (48h TTL)
+curl -s -X POST http://localhost:8000/api/accounts \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Acme Corp","slug":"acme","plan":"pro"}' | jq
+# Response: { "gateway_url": "http://localhost:5001", "api_key": "flwk_...", "expires_at": "..." }
+
+# Get instance status + countdown
+curl -s http://localhost:8000/api/instances/1 \
+  -H "Authorization: Bearer $TOKEN" | jq
+# Response: { "status": "running", "gateway_url": "...", "expires_in_seconds": 172341 }
+
+# List all accounts (superuser only)
+curl -s http://localhost:8000/api/accounts \
+  -H "Authorization: Bearer $TOKEN" | jq
+```
+
+### APIs (management)
+
+```bash
+# Create API
+curl -s -X POST http://localhost:8000/apis/ \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "name": "User Service",
+    "version": "v1",
+    "config": { "target_url": "http://upstream:3000" }
+  }' | jq
+
+# List APIs
+curl -s http://localhost:8000/apis/ \
+  -H "Authorization: Bearer $TOKEN" | jq
+
+# Get API
+curl -s http://localhost:8000/apis/1 \
+  -H "Authorization: Bearer $TOKEN" | jq
+
+# Update API
+curl -s -X PUT http://localhost:8000/apis/1 \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"User Service","version":"v2"}' | jq
+
+# Delete API
+curl -s -X DELETE http://localhost:8000/apis/1 \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+### Gateway Routes (per-account data-plane routing)
+
+```bash
+# Create route
+curl -s -X POST http://localhost:8000/api/gateway-routes \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "account_id": 1,
+    "path": "/users",
+    "method": "GET",
+    "target_url": "http://upstream:3000/users",
+    "auth_required": true
+  }' | jq
+
+# List routes for account
+curl -s "http://localhost:8000/api/gateway-routes?account_id=1" \
+  -H "Authorization: Bearer $TOKEN" | jq
+
+# Toggle active/inactive
+curl -s -X PATCH http://localhost:8000/api/gateway-routes/1/toggle \
+  -H "Authorization: Bearer $TOKEN" | jq
+
+# Delete route
+curl -s -X DELETE http://localhost:8000/api/gateway-routes/1 \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+### API Keys
+
+```bash
+# Generate key (rate_limit_rpm stored in metadata)
+curl -s -X POST http://localhost:8000/api/keys \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"label":"prod-key","rate_limit_rpm":200}' | jq
+# Returns raw key once — store it securely
+
+# List keys (values masked)
+curl -s http://localhost:8000/api/keys \
+  -H "Authorization: Bearer $TOKEN" | jq
+
+# Revoke key
+curl -s -X DELETE http://localhost:8000/api/keys/1 \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+### Secrets
+
+```bash
+# Create encrypted secret
+curl -s -X POST http://localhost:8000/secrets \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"stripe-key","value":"sk_live_..."}' | jq
+
+# List secrets (values masked as ***)
+curl -s http://localhost:8000/secrets \
+  -H "Authorization: Bearer $TOKEN" | jq
+
+# Delete secret
+curl -s -X DELETE http://localhost:8000/secrets/stripe-key \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+### Gateway Proxy (data plane)
+
+```bash
+# Account-scoped route (preferred — tenant isolation enforced)
+curl -s http://localhost:8000/gw/acme/7/users \
+  -H 'X-API-Key: flwk_your_api_key_here'
+
+# With environment override
+curl -s "http://localhost:8000/gw/acme/7/orders?env=staging" \
+  -H 'X-API-Key: flwk_your_api_key_here'
+
+# With version enforcement
+curl -s "http://localhost:8000/gw/acme/7/users?version=v2" \
+  -H 'X-API-Key: flwk_your_api_key_here'
+
+# POST with body (triggers JSON Schema validation if configured)
+curl -s -X POST http://localhost:8000/gw/acme/7/users \
+  -H 'X-API-Key: flwk_your_api_key_here' \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Alice","email":"alice@example.com"}'
+
+# Legacy unscoped route (backward compat)
+curl -s http://localhost:8000/gw/7/users \
+  -H 'X-API-Key: flwk_your_api_key_here'
+```
+
+Response always includes gateway tracing headers:
+```
+X-Gateway-Latency-Ms: 12
+X-Gateway-Url-Source: static        # mini-cloud | pool | static
+X-Gateway-Account: acme
+X-Gateway-Api-Version: v1
+```
+
+### Metrics & Request Logs
+
+```bash
+# Request log summary — hourly buckets + status breakdown + slowest routes
+curl -s "http://localhost:8000/api/request-logs/summary?hours=24" \
+  -H "Authorization: Bearer $TOKEN" | jq
+
+# Raw request logs (paginated)
+curl -s "http://localhost:8000/api/request-logs?hours=6&limit=100" \
+  -H "Authorization: Bearer $TOKEN" | jq
+
+# Prometheus scrape endpoint
+curl -s http://localhost:8000/metrics
+
+# Dashboard aggregate (7-day)
+curl -s http://localhost:8000/metrics/summary \
+  -H "Authorization: Bearer $TOKEN" | jq
+```
+
+### Audit Logs
+
+```bash
+# List with filters
+curl -s "http://localhost:8000/api/audit-logs?action=LOGIN_SUCCESS&limit=50" \
+  -H "Authorization: Bearer $TOKEN" | jq
+
+# Statistics (total events, breakdown by type/user)
+curl -s http://localhost:8000/api/audit-logs/statistics \
+  -H "Authorization: Bearer $TOKEN" | jq
+```
+
+### Health
+
+```bash
+curl -s http://localhost:8000/health | jq
+# { "status": "healthy", "database": { "type": "postgresql", "status": "ok" }, "circuit_breakers": {} }
+```
+
+---
+
+## Running Tests
+
+```bash
+cd backend
+pytest -q                                      # full suite (SQLite, no Redis needed)
+pytest --cov=app --cov-report=term-missing -q  # with coverage
+pytest -m unit -q                              # unit tests only
+pytest -m integration -q                       # integration tests only
+pytest tests/test_e2e_gateway.py               # 10-phase end-to-end pipeline
+```
+
+---
+
+## Project Structure
+
+```
+.
+├── backend/                    FastAPI control plane
+│   ├── app/
+│   │   ├── api/                REST endpoints (apis, keys, secrets, accounts, instances…)
+│   │   ├── gateway/            Proxy pipeline, instance manager, expiry scheduler
+│   │   ├── rate_limiter/       Fixed window / sliding window / token bucket (Redis)
+│   │   ├── storage/            Tiered store — L1 dict → L2 aiosqlite → L3 Postgres
+│   │   ├── security/           API key hashing (salted SHA-256) + Fernet encryption
+│   │   └── db/                 SQLAlchemy async models + connector
+│   ├── alembic/versions/       Migrations 0001–0011
+│   ├── tests/                  35+ test files
+│   └── .env.example            Full env-var reference
+│
+├── frontend/                   React 18 + TypeScript + MUI
+│   └── src/
+│       ├── pages/              Dashboard, APIs, Metrics, AuditLogs, Accounts…
+│       ├── services/           Typed Axios clients for every endpoint
+│       └── hooks/              useAuth (Zustand), useQueryCache, usePermissions
+│
+├── gateway-runtime/            Per-account Node.js/Express isolated gateway
+│   └── src/
+│       ├── middleware/         sanitize → auth → rateLimit → validate → proxy
+│       ├── storage/            L1 Map + L2 better-sqlite3 tiered store
+│       └── logger/             Request log buffer → POST /internal/logs (5s flush)
+│
+├── docker-compose.yml          Dev stack (build-based, hot-reload volumes)
+├── docker-compose.prod.yml     Production stack (image-based, no bind mounts)
+└── README.md
+```
+
+---
+
+## Key Engineering Decisions
+
+| Decision | Choice | Reason |
+|---|---|---|
+| Per-account isolation | Docker container per account | True process isolation; no shared memory or port space |
+| Instance TTL | 48h self-destruct in Node.js | `setTimeout` fires `gracefulShutdown("TTL_EXPIRED")`; APScheduler reaps stragglers |
+| Rate limiter backend | Redis sorted-set sliding window | `ratelimit:{account_id}:{sha256(key)}` — exact per-key rpm from `APIKey.metadata_json` |
+| Secret storage | Fernet + PBKDF2-HMAC-SHA256 | AES-128 with deterministic key expansion from env vars; `${secret:name}` refs in policies |
+| API key hashing | Salted SHA-256 + `hmac.compare_digest` | Constant-time comparison prevents timing attacks |
+| Tiered storage | L1→L2→L3 waterfall reads + write-through | Hot-path reads skip DB; survives Redis/Postgres outages gracefully |
+| Route reload | `asyncio.create_task(trigger_reload(...))` | Non-blocking; CRUD responses never delayed by gateway network calls |
+| Proxy client | `httpx.AsyncClient` pooled (200 conn) | Non-blocking; RFC 7230 hop-by-hop header stripping |
+| DB fallback | PostgreSQL → SQLite → in-memory | Tests and dev need zero infrastructure |
+
+---
+
+## Stack
+
+**Backend:** FastAPI · SQLAlchemy 2.0 async · asyncpg · aiosqlite · Redis · httpx · python-jose · cryptography · APScheduler · prometheus-client · Pydantic v2 · Alembic · structlog · Docker SDK
+
+**Frontend:** React 18 · TypeScript · Vite · Material-UI v5 · Recharts · Zustand · Axios
+
+**Gateway Runtime:** Node.js 22 · Express · TypeScript · ioredis · better-sqlite3 · ajv · http-proxy-middleware
+
+**Infrastructure:** PostgreSQL 16 · Redis 7 · Docker Compose · nginx

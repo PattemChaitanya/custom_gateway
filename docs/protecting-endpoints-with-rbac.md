@@ -1,456 +1,141 @@
-# Protecting API Endpoints with RBAC
+# Protecting Endpoints
 
-This guide shows how to protect your API endpoints using the RBAC system.
+Every management endpoint needs two checks:
 
-## Method 1: Using Decorators (Recommended)
+1. **Authorization**: does the caller hold the permission? → `require_permission("resource:action")`
+2. **Isolation**: does the row belong to the caller's account? → `tenant_filter` / `ensure_same_account`
 
-### Require Specific Permission
+Skipping the second one is the classic bug: a `developer` in account A must not read account B's data just because they hold `api:read`.
 
-```python
-from fastapi import APIRouter, Depends
-from app.authorizers.rbac import require_permission
+References: [rbac-authorization-guide.md](rbac-authorization-guide.md), [multi-tenancy-and-accounts.md](multi-tenancy-and-accounts.md).
 
-router = APIRouter()
+---
 
-@router.post("/apis")
-async def create_api(
-    api_data: APICreate,
-    user = Depends(require_permission("api:create"))
-):
-    """Only users with 'api:create' permission can create APIs."""
-    # Your implementation
-    pass
-
-@router.delete("/apis/{api_id}")
-async def delete_api(
-    api_id: int,
-    user = Depends(require_permission("api:delete"))
-):
-    """Only users with 'api:delete' permission can delete APIs."""
-    # Your implementation
-    pass
-```
-
-### Require Specific Role
+## The building blocks
 
 ```python
-from app.authorizers.rbac import require_role
-
-@router.post("/users")
-async def create_user(
-    user_data: UserCreate,
-    user = Depends(require_role("admin"))
-):
-    """Only users with 'admin' role can create users."""
-    # Your implementation
-    pass
-```
-
-### Multiple Permission Checks
-
-```python
-from fastapi import Depends, HTTPException, status
-
-@router.put("/apis/{api_id}")
-async def update_api(
-    api_id: int,
-    api_data: APIUpdate,
-    user = Depends(require_permission("api:update")),
-    db: AsyncSession = Depends(get_db)
-):
-    """Requires api:update permission."""
-    
-    # Optional: Additional ownership check
-    api = await get_api(db, api_id)
-    if api.owner_id != user.id and not user.is_superuser:
-        # User doesn't own this API and isn't superuser
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Can only update your own APIs"
-        )
-    
-    # Your implementation
-    pass
-```
-
-## Method 2: Manual Permission Check
-
-For more complex scenarios, check permissions manually:
-
-```python
-from app.authorizers.rbac import RBACManager
-
-@router.post("/apis/{api_id}/clone")
-async def clone_api(
-    api_id: int,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-    """Clone an API (requires both read and create permissions)."""
-    
-    manager = RBACManager(db)
-    
-    # Check multiple permissions
-    can_read = await manager.user_has_permission(current_user.id, "api:read")
-    can_create = await manager.user_has_permission(current_user.id, "api:create")
-    
-    if not (can_read and can_create):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Requires both api:read and api:create permissions"
-        )
-    
-    # Your implementation
-    pass
-```
-
-## Method 3: Conditional Permissions (ABAC)
-
-Use the Policy Engine for attribute-based access control:
-
-```python
-from app.authorizers.policies import PolicyEngine, ResourcePermission
-
-@router.put("/apis/{api_id}")
-async def update_api(
-    api_id: int,
-    api_data: APIUpdate,
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-    """Update API with conditional access."""
-    
-    # Get the API
-    api = await get_api(db, api_id)
-    
-    # Create resource permission object
-    resource = ResourcePermission(
-        resource_type="api",
-        resource_id=str(api_id),
-        owner_id=api.owner_id,
-        visibility=api.config.get("visibility", "private")
-    )
-    
-    # Evaluate policy
-    engine = PolicyEngine()
-    user_dict = {
-        "id": current_user.id,
-        "roles": current_user.roles.split(",") if current_user.roles else [],
-        "is_superuser": current_user.is_superuser
-    }
-    
-    allowed = engine.evaluate(user_dict, resource, "update")
-    
-    if not allowed:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not authorized to update this API"
-        )
-    
-    # Your implementation
-    pass
-```
-
-## Complete Example: Protected CRUD Endpoints
-
-```python
-from typing import List
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.ext.asyncio import AsyncSession
-from app.db.connector import get_db
-from app.db.models import User, API
+from fastapi import Depends, HTTPException
+from app.authorizers.rbac import require_permission, require_role, RBACManager
 from app.api.auth.auth_dependency import get_current_user
-from app.authorizers.rbac import require_permission
+from app.api.tenancy import (
+    tenant_filter,          # account id to filter by; None only for superusers
+    ensure_same_account,    # 404 unless same account (or superuser)
+    ensure_environment_usable,
+    require_superuser,      # 403 unless superuser
+    ensure_not_root,        # 409 if the target is the account's root owner
+)
+from app.rate_limiter.dependencies import management_rate_limit
+```
 
-router = APIRouter(prefix="/apis", tags=["APIs"])
+| Dependency | Gives you |
+|---|---|
+| `Depends(get_current_user)` | Signed-in user, already through the **account gate** (pending users get 403 outside `/auth/*` and `/user/me`) |
+| `Depends(require_permission("x:y"))` | The same, plus the permission check (superusers bypass) |
+| `Depends(require_role("admin"))` | Role check; use sparingly |
+| `Depends(management_rate_limit)` | Per-user rate limit for management routers |
+
+The user object supports both `user.account_id` and `user.get("account_id")`.
+
+---
+
+## Worked example: a tenant-owned resource
+
+Model, with an owning account:
+
+```python
+class Widget(Base):
+    __tablename__ = "widgets"
+    id = Column(Integer, primary_key=True)
+    account_id = Column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"), index=True)
+    name = Column(String, nullable=False)
+```
+
+Router:
+
+```python
+router = APIRouter(prefix="/api/widgets", tags=["Widgets"],
+                   dependencies=[Depends(management_rate_limit)])
 
 
-@router.post("/", status_code=status.HTTP_201_CREATED)
-async def create_api(
-    api_data: APICreate,
-    db: AsyncSession = Depends(get_db),
-    user: User = Depends(require_permission("api:create"))
-):
-    """Create a new API. Requires api:create permission."""
-    
-    api = API(
-        name=api_data.name,
-        version=api_data.version,
-        description=api_data.description,
-        owner_id=user.id,  # Set current user as owner
-        config=api_data.config
-    )
-    
-    db.add(api)
+async def _get_widget_or_404(db, widget_id: int, actor) -> Widget:
+    widget = await db.get(Widget, widget_id)
+    if widget is None:
+        raise HTTPException(404, "Widget not found")
+    ensure_same_account(actor, widget.account_id, "Widget")   # other account → 404
+    return widget
+
+
+@router.post("", status_code=201)
+async def create_widget(body: WidgetIn, db: AsyncSession = Depends(get_db),
+                        user=Depends(require_permission("widget:create"))):
+    widget = Widget(name=body.name, account_id=tenant_filter(user))
+    db.add(widget)
     await db.commit()
-    await db.refresh(api)
-    
-    return api
+    await db.refresh(widget)
+    return widget
 
 
-@router.get("/", response_model=List[APIResponse])
-async def list_apis(
-    db: AsyncSession = Depends(get_db),
-    user: User = Depends(require_permission("api:list"))
-):
-    """List all APIs. Requires api:list permission."""
-    
-    # Regular users see only their APIs
-    # Admins/superusers see all APIs
-    if user.is_superuser:
-        result = await db.execute(select(API))
-    else:
-        result = await db.execute(
-            select(API).where(API.owner_id == user.id)
-        )
-    
-    apis = result.scalars().all()
-    return apis
+@router.get("")
+async def list_widgets(db: AsyncSession = Depends(get_db),
+                       user=Depends(require_permission("widget:list"))):
+    q = select(Widget).order_by(Widget.id)
+    acct = tenant_filter(user)
+    if acct is not None:              # None = superuser: see everything
+        q = q.where(Widget.account_id == acct)
+    return (await db.execute(q)).scalars().all()
 
 
-@router.get("/{api_id}", response_model=APIResponse)
-async def get_api(
-    api_id: int,
-    db: AsyncSession = Depends(get_db),
-    user: User = Depends(require_permission("api:read"))
-):
-    """Get API by ID. Requires api:read permission."""
-    
-    result = await db.execute(select(API).where(API.id == api_id))
-    api = result.scalar_one_or_none()
-    
-    if not api:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="API not found"
-        )
-    
-    # Check if user can access this API
-    if api.owner_id != user.id and not user.is_superuser:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not authorized to access this API"
-        )
-    
-    return api
-
-
-@router.put("/{api_id}", response_model=APIResponse)
-async def update_api(
-    api_id: int,
-    api_data: APIUpdate,
-    db: AsyncSession = Depends(get_db),
-    user: User = Depends(require_permission("api:update"))
-):
-    """Update API. Requires api:update permission."""
-    
-    result = await db.execute(select(API).where(API.id == api_id))
-    api = result.scalar_one_or_none()
-    
-    if not api:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="API not found"
-        )
-    
-    # Only owner or superuser can update
-    if api.owner_id != user.id and not user.is_superuser:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Can only update your own APIs"
-        )
-    
-    # Update fields
-    for field, value in api_data.dict(exclude_unset=True).items():
-        setattr(api, field, value)
-    
+@router.delete("/{widget_id}", status_code=204)
+async def delete_widget(widget_id: int, db: AsyncSession = Depends(get_db),
+                        user=Depends(require_permission("widget:delete"))):
+    widget = await _get_widget_or_404(db, widget_id, user)
+    await db.delete(widget)
     await db.commit()
-    await db.refresh(api)
-    
-    return api
-
-
-@router.delete("/{api_id}", status_code=status.HTTP_200_OK)
-async def delete_api(
-    api_id: int,
-    db: AsyncSession = Depends(get_db),
-    user: User = Depends(require_permission("api:delete"))
-):
-    """Delete API. Requires api:delete permission."""
-    
-    result = await db.execute(select(API).where(API.id == api_id))
-    api = result.scalar_one_or_none()
-    
-    if not api:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="API not found"
-        )
-    
-    # Only owner or superuser can delete
-    if api.owner_id != user.id and not user.is_superuser:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Can only delete your own APIs"
-        )
-    
-    await db.delete(api)
-    await db.commit()
-    
-    return {"message": f"API {api_id} deleted successfully"}
 ```
 
-## Testing Protected Endpoints
+Then:
 
-### Test Script
+1. register the router in `app/main.py`, **before** `gateway_router`;
+2. add `widget:*` to `default_permissions` and the right roles in `app/authorizers/init.py` (seeded on next start);
+3. write an Alembic migration (`0015_…`) creating the table, backfilling `account_id` if needed;
+4. add tests: same-account success, other-account 404, missing permission 403, pending user 403.
+
+For APIs specifically, use the existing helper `app/api/apis/_helpers.get_api_or_404(db, api_id, account_id)`.
+
+---
+
+## Rules of thumb
+
+**Answer 404, not 403, for another account's rows.** A 403 confirms the row exists. `ensure_same_account` does this for you.
+
+**Never trust `account_id` from the request body.** Take it from `tenant_filter(user)`. Only superuser-only endpoints may accept an explicit account id.
+
+**Never treat "no account" as "no filter" unless the caller is a superuser.** `tenant_filter` raises for a pending user; don't replace it with `getattr(user, "account_id", None)` in new code.
+
+**Platform-wide actions are superuser-only.** Use `require_superuser(user, "Doing X")`. Example: listing users across accounts, changing an account's plan.
+
+**Protect the root owner.** Before demoting, deactivating, removing or deleting a user, call `await ensure_not_root(db, user, "remove them from the account")`.
+
+**Prefer permissions to roles.** `require_permission("api:delete")` keeps working when an account invents a custom role; `require_role("admin")` does not.
+
+**Shared reference data.** Some tables use `account_id IS NULL` for rows shared by everyone (environments, platform roles). Filter with `(Model.account_id.is_(None)) | (Model.account_id == acct)` and only let superusers edit the shared rows. See `tenancy.scope_clause` and `ensure_environment_usable`.
+
+**Unauthenticated machine endpoints** (like `/internal/*` for gateway runtimes) don't use user auth at all: verify a per-instance secret (`X-Account-Secret`) and scope by that instance's account.
+
+---
+
+## Testing
 
 ```python
-# test_protected_endpoints.py
-import pytest
-from httpx import AsyncClient
-
-@pytest.mark.asyncio
-async def test_create_api_without_permission(client: AsyncClient):
-    """Test that users without permission can't create APIs."""
-    
-    # Login as viewer (no api:create permission)
-    login_response = await client.post("/auth/login", json={
-        "email": "viewer@example.com",
-        "password": "password"
-    })
-    token = login_response.json()["access_token"]
-    
-    # Try to create API
-    response = await client.post(
-        "/apis",
-        headers={"Authorization": f"Bearer {token}"},
-        json={"name": "Test API", "version": "1.0"}
-    )
-    
-    # Should be forbidden
-    assert response.status_code == 403
+async def test_other_account_gets_404(client, token_account_a, widget_of_account_b):
+    r = await client.get(f"/api/widgets/{widget_of_account_b.id}",
+                         headers={"Authorization": f"Bearer {token_account_a}"})
+    assert r.status_code == 404
 
 
-@pytest.mark.asyncio
-async def test_create_api_with_permission(client: AsyncClient):
-    """Test that users with permission can create APIs."""
-    
-    # Login as developer (has api:create permission)
-    login_response = await client.post("/auth/login", json={
-        "email": "developer@example.com",
-        "password": "password"
-    })
-    token = login_response.json()["access_token"]
-    
-    # Create API
-    response = await client.post(
-        "/apis",
-        headers={"Authorization": f"Bearer {token}"},
-        json={"name": "Test API", "version": "1.0"}
-    )
-    
-    # Should succeed
-    assert response.status_code == 201
+async def test_pending_user_blocked(client, token_pending):
+    r = await client.get("/api/widgets", headers={"Authorization": f"Bearer {token_pending}"})
+    assert r.status_code == 403
 ```
 
-## Best Practices
-
-### 1. Always Check Ownership + Permission
-
-```python
-# GOOD: Check both permission and ownership
-@router.delete("/resources/{id}")
-async def delete_resource(
-    id: int,
-    user = Depends(require_permission("resource:delete")),
-    db = Depends(get_db)
-):
-    resource = await get_resource(db, id)
-    
-    # Permission check (done by decorator)
-    # Owner check (manual)
-    if resource.owner_id != user.id and not user.is_superuser:
-        raise HTTPException(status_code=403)
-    
-    await delete(resource)
-```
-
-### 2. Use Specific Permissions
-
-```python
-# GOOD: Specific permissions
-require_permission("api:create")
-require_permission("api:delete")
-
-# BAD: Too broad
-require_role("admin")  # Unless you really need to restrict to admins only
-```
-
-### 3. Document Required Permissions
-
-```python
-@router.post("/apis")
-async def create_api(
-    user = Depends(require_permission("api:create"))
-):
-    """
-    Create a new API.
-    
-    **Required Permission**: api:create
-    **Available to**: admin, developer roles
-    """
-    pass
-```
-
-### 4. Provide Clear Error Messages
-
-```python
-from fastapi import HTTPException, status
-
-if not has_permission:
-    raise HTTPException(
-        status_code=status.HTTP_403_FORBIDDEN,
-        detail={
-            "error": "permission_denied",
-            "required_permission": "api:create",
-            "message": "You need the 'api:create' permission to perform this action"
-        }
-    )
-```
-
-### 5. Log Authorization Events
-
-```python
-from app.logging_config import get_logger
-
-logger = get_logger("authorization")
-
-@router.delete("/apis/{api_id}")
-async def delete_api(
-    api_id: int,
-    user = Depends(require_permission("api:delete"))
-):
-    logger.info(
-        f"User {user.id} ({user.email}) attempting to delete API {api_id}",
-        extra={
-            "user_id": user.id,
-            "action": "DELETE_API",
-            "resource_id": api_id
-        }
-    )
-    
-    # Your implementation
-    pass
-```
-
-## Summary
-
-Choose the right method for your use case:
-
-- **Simple permission check**: Use `require_permission()` decorator
-- **Role-based check**: Use `require_role()` decorator  
-- **Complex logic**: Use `RBACManager` manually
-- **Attribute-based**: Use `PolicyEngine`
-- **Ownership**: Combine permission with manual ownership check
-
-All methods integrate seamlessly with FastAPI's dependency injection system!
+`backend/tests/test_authorization.py` and `test_rbac.py` show the fixtures in use.

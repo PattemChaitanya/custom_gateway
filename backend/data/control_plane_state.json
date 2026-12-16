@@ -1,0 +1,31 @@
+{
+  "version": "control-plane-state/v1",
+  "saved_at": 1773340300.4077559,
+  "registry": {
+    "services": {},
+    "rr_counters": {}
+  },
+  "scheduler": {
+    "queue": [],
+    "jobs": {},
+    "dlq": [],
+    "lease_seconds": 30,
+    "base_backoff_seconds": 2,
+    "max_backoff_seconds": 60
+  },
+  "autoscaler": {
+    "current_replicas": 1,
+    "last_scaled_at": 0.0,
+    "min_replicas": 1,
+    "max_replicas": 10
+  },
+  "simulated_latency_p95_ms": 50.0,
+  "last_control_loop_state": {
+    "expired_instances": [],
+    "autoscaler_decision": {
+      "replicas": 1,
+      "action": "none",
+      "reason": "steady"
+    }
+  }
+}

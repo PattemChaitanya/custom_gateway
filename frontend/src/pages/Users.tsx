@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState } from "react";
 import {
   Box,
   Button,
@@ -18,11 +18,6 @@ import {
   TextField,
   Typography,
   Alert,
-  CircularProgress,
-  FormControl,
-  InputLabel,
-  Select,
-  MenuItem,
   Switch,
   FormControlLabel,
   Paper,
@@ -42,13 +37,37 @@ import userService, {
 } from "../services/users";
 import authorizersService, { type Role } from "../services/authorizers";
 import usePermissions from "../hooks/usePermissions";
+import { useQueryCache } from "../hooks/useQueryCache";
+import { TableSkeleton } from "../components/Skeletons";
+
+import Notice from "../components/Notice";
+import AssignRoleDialog from "./Authorizers/AssignRoleDialog";
+/** Safely extract a human-readable message from an axios error. */
+function apiError(err: any, fallback: string): string {
+  const detail = err?.response?.data?.detail;
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail))
+    return detail.map((e: any) => e.msg ?? JSON.stringify(e)).join("; ");
+  return fallback;
+}
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const Users: React.FC = () => {
-  const [users, setUsers] = useState<User[]>([]);
-  const [roles, setRoles] = useState<Role[]>([]);
-  const [loading, setLoading] = useState(true);
+  const {
+    data: users = [],
+    loading: usersLoading,
+    error: fetchError,
+    refetch: refetchUsers,
+  } = useQueryCache<User[]>("users", () => userService.listUsers());
+  const { data: roles = [] } = useQueryCache<Role[]>("user-roles", () =>
+    authorizersService.listRoles(),
+  );
+  const loading = usersLoading;
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+
+  const displayError = fetchError || error;
 
   // Edit user dialog
   const [editDialogOpen, setEditDialogOpen] = useState(false);
@@ -69,9 +88,7 @@ const Users: React.FC = () => {
   const [selectedUser, setSelectedUser] = useState<UserWithRoles | null>(null);
 
   // Assign role dialog
-  const [assignRoleDialogOpen, setAssignRoleDialogOpen] = useState(false);
-  const [assignRoleUserId, setAssignRoleUserId] = useState<number | null>(null);
-  const [selectedRoleId, setSelectedRoleId] = useState<number | string>("");
+  const [assignUser, setAssignUser] = useState<User | null>(null);
 
   // Delete dialog
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
@@ -79,34 +96,13 @@ const Users: React.FC = () => {
 
   const { hasPermission, isSuperuser } = usePermissions();
 
-  useEffect(() => {
-    loadData();
-  }, []);
-
-  const loadData = async () => {
-    try {
-      setLoading(true);
-      const [usersData, rolesData] = await Promise.all([
-        userService.listUsers(),
-        authorizersService.listRoles(),
-      ]);
-      setUsers(usersData);
-      setRoles(rolesData);
-      setError(null);
-    } catch (err: any) {
-      setError(err.response?.data?.detail || "Failed to load data");
-    } finally {
-      setLoading(false);
-    }
-  };
-
   const handleViewDetails = async (user: User) => {
     try {
       const detailedUser = await userService.getUser(user.id);
       setSelectedUser(detailedUser);
       setDetailsDialogOpen(true);
     } catch (err: any) {
-      setError(err.response?.data?.detail || "Failed to load user details");
+      setError(apiError(err, "Failed to load user details"));
     }
   };
 
@@ -115,7 +111,7 @@ const Users: React.FC = () => {
     setEditFormData({
       email: user.email,
       is_active: user.is_active,
-      is_superuser: user.is_superuser,
+      ...(isSuperuser ? { is_superuser: user.is_superuser } : {}),
     });
     setEditDialogOpen(true);
   };
@@ -133,39 +129,9 @@ const Users: React.FC = () => {
       await userService.updateUser(editingUser.id, editFormData);
       setSuccess("User updated successfully");
       handleCloseEditDialog();
-      loadData();
-      setTimeout(() => setSuccess(null), 3000);
+      refetchUsers();
     } catch (err: any) {
-      setError(err.response?.data?.detail || "Failed to update user");
-    }
-  };
-
-  const handleOpenAssignRoleDialog = (userId: number) => {
-    setAssignRoleUserId(userId);
-    setSelectedRoleId("");
-    setAssignRoleDialogOpen(true);
-  };
-
-  const handleCloseAssignRoleDialog = () => {
-    setAssignRoleDialogOpen(false);
-    setAssignRoleUserId(null);
-    setSelectedRoleId("");
-  };
-
-  const handleAssignRole = async () => {
-    if (!assignRoleUserId || !selectedRoleId) return;
-
-    try {
-      await authorizersService.assignRoleToUser({
-        user_id: assignRoleUserId,
-        role_id: Number(selectedRoleId),
-      });
-      setSuccess("Role assigned successfully");
-      handleCloseAssignRoleDialog();
-      loadData();
-      setTimeout(() => setSuccess(null), 3000);
-    } catch (err: any) {
-      setError(err.response?.data?.detail || "Failed to assign role");
+      setError(apiError(err, "Failed to update user"));
     }
   };
 
@@ -186,10 +152,9 @@ const Users: React.FC = () => {
       await userService.deleteUser(userToDelete.id);
       setSuccess("User deleted successfully");
       handleCloseDeleteDialog();
-      loadData();
-      setTimeout(() => setSuccess(null), 3000);
+      refetchUsers();
     } catch (err: any) {
-      setError(err.response?.data?.detail || "Failed to delete user");
+      setError(apiError(err, "Failed to delete user"));
     }
   };
 
@@ -228,32 +193,32 @@ const Users: React.FC = () => {
               Add User
             </Button>
           ) : null}
-          <Button startIcon={<RefreshIcon />} onClick={loadData} sx={{ mr: 1 }}>
+          <Button
+            startIcon={<RefreshIcon />}
+            onClick={() => refetchUsers()}
+            sx={{ mr: 1 }}
+          >
             Refresh
           </Button>
         </Box>
       </Box>
 
-      {error && (
-        <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError(null)}>
-          {error}
-        </Alert>
-      )}
+      <Notice show={displayError} severity="error" sx={{ mb: 2 }} onClose={() => setError(null)}>
+          {displayError}
+        </Notice>
 
-      {success && (
-        <Alert
+      <Notice show={success}
           severity="success"
           sx={{ mb: 2 }}
           onClose={() => setSuccess(null)}
         >
           {success}
-        </Alert>
-      )}
+        </Notice>
 
       {loading ? (
-        <Box sx={{ display: "flex", justifyContent: "center", p: 4 }}>
-          <CircularProgress />
-        </Box>
+        <Card>
+          <TableSkeleton columns={7} rows={4} />
+        </Card>
       ) : (
         <Card>
           <TableContainer>
@@ -264,7 +229,7 @@ const Users: React.FC = () => {
                   <TableCell>Email</TableCell>
                   <TableCell>Status</TableCell>
                   <TableCell>Roles</TableCell>
-                  <TableCell>Superuser</TableCell>
+                  {isSuperuser && <TableCell>Superuser</TableCell>}
                   <TableCell>Created At</TableCell>
                   <TableCell align="right">Actions</TableCell>
                 </TableRow>
@@ -273,7 +238,14 @@ const Users: React.FC = () => {
                 {users.map((user) => (
                   <TableRow key={user.id}>
                     <TableCell>{user.id}</TableCell>
-                    <TableCell>{user.email}</TableCell>
+                    <TableCell>
+                      {user.email}
+                      {user.is_root && (
+                        <Tooltip title="Created this account. Can't be removed, deactivated, deleted or lose the owner role.">
+                          <Chip label="Root" size="small" color="warning" sx={{ ml: 1 }} />
+                        </Tooltip>
+                      )}
+                    </TableCell>
                     <TableCell>
                       <Chip
                         label={user.is_active ? "Active" : "Inactive"}
@@ -299,18 +271,20 @@ const Users: React.FC = () => {
                         </Typography>
                       )}
                     </TableCell>
-                    <TableCell>
-                      {user.is_superuser ? (
-                        <Chip
-                          icon={<SecurityIcon />}
-                          label="Yes"
-                          color="error"
-                          size="small"
-                        />
-                      ) : (
-                        "No"
-                      )}
-                    </TableCell>
+                    {isSuperuser && (
+                      <TableCell>
+                        {user.is_superuser ? (
+                          <Chip
+                            icon={<SecurityIcon />}
+                            label="Yes"
+                            color="error"
+                            size="small"
+                          />
+                        ) : (
+                          "No"
+                        )}
+                      </TableCell>
+                    )}
                     <TableCell>
                       {user.created_at
                         ? new Date(user.created_at).toLocaleDateString()
@@ -336,24 +310,29 @@ const Users: React.FC = () => {
                         </Tooltip>
                       )}
                       {hasPermission("role:assign") && (
-                        <Tooltip title="Assign Role">
+                        <Tooltip title="Roles">
                           <IconButton
                             size="small"
-                            onClick={() => handleOpenAssignRoleDialog(user.id)}
+                            aria-label={`Roles for ${user.email}`}
+                            onClick={() => setAssignUser(user)}
                           >
                             <PersonAddIcon fontSize="small" />
                           </IconButton>
                         </Tooltip>
                       )}
                       {hasPermission("user:delete") && (
-                        <Tooltip title="Delete User">
-                          <IconButton
-                            size="small"
-                            color="error"
-                            onClick={() => handleOpenDeleteDialog(user)}
-                          >
-                            <DeleteIcon fontSize="small" />
-                          </IconButton>
+                        <Tooltip title={user.is_root ? "The account root can't be deleted" : "Delete User"}>
+                          <span>
+                            <IconButton
+                              size="small"
+                              color="error"
+                              aria-label={`Delete ${user.email}`}
+                              disabled={!!user.is_root}
+                              onClick={() => handleOpenDeleteDialog(user)}
+                            >
+                              <DeleteIcon fontSize="small" />
+                            </IconButton>
+                          </span>
                         </Tooltip>
                       )}
                     </TableCell>
@@ -387,6 +366,7 @@ const Users: React.FC = () => {
             <FormControlLabel
               control={
                 <Switch
+                  disabled={!!editingUser?.is_root}
                   checked={editFormData.is_active ?? true}
                   onChange={(e) =>
                     setEditFormData({
@@ -396,7 +376,7 @@ const Users: React.FC = () => {
                   }
                 />
               }
-              label="Active"
+              label={editingUser?.is_root ? "Active (the account root can't be deactivated)" : "Active"}
             />
             {isSuperuser && (
               <FormControlLabel
@@ -431,7 +411,15 @@ const Users: React.FC = () => {
       {/* Create User Dialog */}
       <Dialog
         open={createDialogOpen}
-        onClose={() => setCreateDialogOpen(false)}
+        onClose={() => {
+          setCreateDialogOpen(false);
+          setCreateFormData({
+            email: "",
+            password: "",
+            is_active: true,
+            is_superuser: false,
+          });
+        }}
         maxWidth="sm"
         fullWidth
       >
@@ -452,6 +440,8 @@ const Users: React.FC = () => {
               type="password"
               fullWidth
               value={createFormData.password}
+              helperText="8–72 characters"
+              inputProps={{ maxLength: 72 }}
               onChange={(e) =>
                 setCreateFormData({
                   ...createFormData,
@@ -492,21 +482,55 @@ const Users: React.FC = () => {
           </Box>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setCreateDialogOpen(false)}>Cancel</Button>
+          <Button
+            onClick={() => {
+              setCreateDialogOpen(false);
+              setCreateFormData({
+                email: "",
+                password: "",
+                is_active: true,
+                is_superuser: false,
+              });
+            }}
+          >
+            Cancel
+          </Button>
           <Button
             onClick={async () => {
+              if (!createFormData.email.trim()) {
+                setError("Email is required");
+                return;
+              }
+              if (!EMAIL_RE.test(createFormData.email)) {
+                setError("Please enter a valid email address");
+                return;
+              }
+              if (createFormData.password.length < 8) {
+                setError("Password must be at least 8 characters");
+                return;
+              }
               try {
-                await userService.createUser(createFormData as any);
+                await userService.createUser(createFormData);
                 setSuccess("User created successfully");
                 setCreateDialogOpen(false);
-                loadData();
-                setTimeout(() => setSuccess(null), 3000);
+                setCreateFormData({
+                  email: "",
+                  password: "",
+                  is_active: true,
+                  is_superuser: false,
+                });
+                refetchUsers();
               } catch (err: any) {
-                setError(err.response?.data?.detail || "Failed to create user");
+                setError(apiError(err, "Failed to create user"));
               }
             }}
             variant="contained"
             color="primary"
+            disabled={
+              !createFormData.email.trim() ||
+              !EMAIL_RE.test(createFormData.email) ||
+              createFormData.password.length < 8
+            }
           >
             Create
           </Button>
@@ -538,10 +562,12 @@ const Users: React.FC = () => {
                   <strong>Active:</strong>{" "}
                   {selectedUser.is_active ? "Yes" : "No"}
                 </Typography>
-                <Typography>
-                  <strong>Superuser:</strong>{" "}
-                  {selectedUser.is_superuser ? "Yes" : "No"}
-                </Typography>
+                {isSuperuser && (
+                  <Typography>
+                    <strong>Superuser:</strong>{" "}
+                    {selectedUser.is_superuser ? "Yes" : "No"}
+                  </Typography>
+                )}
               </Paper>
 
               <Paper sx={{ p: 2, mb: 2 }}>
@@ -598,44 +624,19 @@ const Users: React.FC = () => {
         </DialogActions>
       </Dialog>
 
-      {/* Assign Role Dialog */}
-      <Dialog
-        open={assignRoleDialogOpen}
-        onClose={handleCloseAssignRoleDialog}
-        maxWidth="sm"
-        fullWidth
-      >
-        <DialogTitle>Assign Role to User</DialogTitle>
-        <DialogContent>
-          <Box sx={{ pt: 2 }}>
-            <FormControl fullWidth>
-              <InputLabel>Select Role</InputLabel>
-              <Select
-                value={selectedRoleId}
-                onChange={(e) => setSelectedRoleId(e.target.value)}
-                label="Select Role"
-              >
-                {roles.map((role) => (
-                  <MenuItem key={role.id} value={role.id}>
-                    {role.name} - {role.description}
-                  </MenuItem>
-                ))}
-              </Select>
-            </FormControl>
-          </Box>
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={handleCloseAssignRoleDialog}>Cancel</Button>
-          <Button
-            onClick={handleAssignRole}
-            variant="contained"
-            color="primary"
-            disabled={!selectedRoleId}
-          >
-            Assign
-          </Button>
-        </DialogActions>
-      </Dialog>
+      {/* Roles for a user (multi-select, current roles pre-ticked) */}
+      <AssignRoleDialog
+        open={!!assignUser}
+        user={assignUser}
+        roles={roles}
+        isSuperuser={isSuperuser}
+        onClose={() => setAssignUser(null)}
+        onSaved={(msg) => {
+          setAssignUser(null);
+          setSuccess(msg);
+          refetchUsers();
+        }}
+      />
 
       {/* Delete User Dialog */}
       <Dialog open={deleteDialogOpen} onClose={handleCloseDeleteDialog}>

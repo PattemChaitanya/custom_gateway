@@ -7,10 +7,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel, Field
 from app.db.connector import get_db
 from app.security.secrets import SecretsManager
-from app.api.auth.auth_dependency import get_current_user
-from app.db.models import User
+from app.authorizers.rbac import require_permission
+from app.rate_limiter.dependencies import management_rate_limit
 
-router = APIRouter(prefix="/api/secrets", tags=["Secrets"])
+router = APIRouter(
+    prefix="/api/secrets",
+    tags=["Secrets"],
+    dependencies=[Depends(management_rate_limit)],
+)
 
 
 # Helper function to safely convert datetime or string to ISO format
@@ -85,7 +89,7 @@ class SecretDetailResponse(SecretResponse):
 async def create_secret(
     secret_data: SecretCreate,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user=Depends(require_permission("secret:create")),
 ):
     """
     Create a new secret.
@@ -100,7 +104,7 @@ async def create_secret(
             detail="Either 'name' or 'key' must be provided",
         )
 
-    manager = SecretsManager(db)
+    manager = SecretsManager(db, account_id=getattr(current_user, "account_id", None))
 
     try:
         result = await manager.store_secret(
@@ -109,6 +113,8 @@ async def create_secret(
             description=secret_data.description,
             tags=secret_data.tags,
         )
+
+        await db.commit()
 
         return SecretResponse(
             id=result.id,
@@ -132,7 +138,7 @@ async def create_secret(
 async def list_secrets(
     tags: Optional[str] = Query(None, description="Filter by tag"),
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user=Depends(require_permission("secret:list")),
 ):
     """
     List all secrets.
@@ -140,7 +146,7 @@ async def list_secrets(
     Returns secret metadata without decrypted values.
     Optionally filter by tags.
     """
-    manager = SecretsManager(db)
+    manager = SecretsManager(db, account_id=getattr(current_user, "account_id", None))
 
     try:
         secrets = await manager.list_secrets(tags=tags)
@@ -169,14 +175,14 @@ async def get_secret(
     name: str,
     decrypt: bool = Query(False, description="Whether to decrypt the value"),
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user=Depends(require_permission("secret:read")),
 ):
     """
     Get a specific secret by name.
 
     Set decrypt=true to include the decrypted value in the response.
     """
-    manager = SecretsManager(db)
+    manager = SecretsManager(db, account_id=getattr(current_user, "account_id", None))
 
     result = await manager.get_secret(name, decrypt=decrypt)
 
@@ -204,12 +210,12 @@ async def update_secret(
     name: str,
     secret_data: SecretUpdate,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user=Depends(require_permission("secret:update")),
 ):
     """
     Update a secret's value and/or description.
     """
-    manager = SecretsManager(db)
+    manager = SecretsManager(db, account_id=getattr(current_user, "account_id", None))
 
     # Verify the secret exists
     existing = await manager.get_secret(name, decrypt=False)
@@ -232,6 +238,8 @@ async def update_secret(
             tags=tags,
         )
 
+        await db.commit()
+
         return SecretResponse(
             id=result.id,
             name=result.name,
@@ -253,10 +261,10 @@ async def update_secret(
 async def delete_secret(
     name: str,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user=Depends(require_permission("secret:delete")),
 ):
     """Delete a secret permanently."""
-    manager = SecretsManager(db)
+    manager = SecretsManager(db, account_id=getattr(current_user, "account_id", None))
 
     success = await manager.delete_secret(name)
 
@@ -266,6 +274,8 @@ async def delete_secret(
             detail=f"Secret '{name}' not found",
         )
 
+    await db.commit()
+
     return {"message": f"Secret '{name}' deleted successfully"}
 
 
@@ -274,14 +284,14 @@ async def rotate_secret(
     name: str,
     rotate_data: SecretRotate,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user=Depends(require_permission("secret:update")),
 ):
     """
     Rotate a secret with a new value.
 
     Preserves existing description and tags while updating the encrypted value.
     """
-    manager = SecretsManager(db)
+    manager = SecretsManager(db, account_id=getattr(current_user, "account_id", None))
 
     # Verify the secret exists and get current metadata
     existing = await manager.get_secret(name, decrypt=False)
@@ -299,6 +309,8 @@ async def rotate_secret(
             description=existing.description,
             tags=existing.tags,
         )
+
+        await db.commit()
 
         return SecretResponse(
             id=result.id,

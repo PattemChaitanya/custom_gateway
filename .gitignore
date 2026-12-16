@@ -8,3 +8,12 @@ dist/
 .DS_Store
 *.db
 coverage
+
+*.db-shm
+*.db-wal
+
+prompt.md
+
+.claude
+
+backend/data/

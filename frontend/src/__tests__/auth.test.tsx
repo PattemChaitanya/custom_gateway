@@ -7,6 +7,7 @@ jest.mock("../services/auth", () => ({
   register: jest.fn(),
   login: jest.fn(),
   me: jest.fn(),
+  checkEmailAvailable: jest.fn(async () => ({ valid: true, available: true })),
 }));
 
 test("Register calls API and navigates", async () => {
@@ -20,18 +21,20 @@ test("Register calls API and navigates", async () => {
     </BrowserRouter>
   );
 
-  fireEvent.change(screen.getByPlaceholderText(/email/i), {
+  fireEvent.change(screen.getByLabelText(/^email/i), {
     target: { value: "new@x.com" },
   });
-  fireEvent.change(screen.getByPlaceholderText(/^password$/i), {
+  fireEvent.change(screen.getByLabelText(/^password/i), {
     target: { value: "password1" },
   });
-  fireEvent.change(screen.getByPlaceholderText(/confirm password/i), {
+  fireEvent.change(screen.getByLabelText(/^confirm password/i), {
     target: { value: "password1" },
   });
+  // wait for the email check to finish
+  await screen.findByText("Email is available", {}, { timeout: 2000 });
 
-  fireEvent.click(screen.getByLabelText(/i accept terms of use/i));
-  fireEvent.click(screen.getByRole("button", { name: /register now/i }));
+  fireEvent.click(screen.getByLabelText(/i accept the terms of use/i));
+  fireEvent.click(screen.getByRole("button", { name: /create account/i }));
 
   await waitFor(() => {
     expect(authService.register).toHaveBeenCalled();

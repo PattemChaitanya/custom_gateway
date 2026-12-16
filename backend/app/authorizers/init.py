@@ -60,13 +60,32 @@ async def init_rbac_system(session: AsyncSession, force: bool = False) -> dict:
             {"name": "role:delete", "resource": "role", "action": "delete"},
             {"name": "role:list", "resource": "role", "action": "list"},
             {"name": "role:assign", "resource": "role", "action": "assign"},
+
+            # Secret Management
+            {"name": "secret:create", "resource": "secret", "action": "create"},
+            {"name": "secret:read", "resource": "secret", "action": "read"},
+            {"name": "secret:update", "resource": "secret", "action": "update"},
+            {"name": "secret:delete", "resource": "secret", "action": "delete"},
+            {"name": "secret:list", "resource": "secret", "action": "list"},
+
+            # Connector Management
+            {"name": "connector:create", "resource": "connector", "action": "create"},
+            {"name": "connector:read", "resource": "connector", "action": "read"},
+            {"name": "connector:update", "resource": "connector", "action": "update"},
+            {"name": "connector:delete", "resource": "connector", "action": "delete"},
+            {"name": "connector:list", "resource": "connector", "action": "list"},
+
+            # Control Plane / Mini-Cloud
+            {"name": "controlplane:read", "resource": "controlplane", "action": "read"},
+            {"name": "controlplane:write",
+                "resource": "controlplane", "action": "write"},
         ]
 
         # Create permissions
         for perm_data in default_permissions:
             try:
                 existing_perms = await manager.list_permissions()
-                if not force and any(p.name == perm_data["name"] for p in existing_perms):
+                if not force and any(p.name == perm_data["name"] and p.account_id is None for p in existing_perms):
                     results["permissions_skipped"].append(perm_data["name"])
                     continue
 
@@ -89,6 +108,26 @@ async def init_rbac_system(session: AsyncSession, force: bool = False) -> dict:
                     "user:create", "user:read", "user:update", "user:delete", "user:list",
                     "key:create", "key:read", "key:update", "key:delete", "key:list",
                     "role:create", "role:read", "role:update", "role:delete", "role:list", "role:assign",
+                    "secret:create", "secret:read", "secret:update", "secret:delete", "secret:list",
+                    "connector:create", "connector:read", "connector:update", "connector:delete", "connector:list",
+                    "controlplane:read", "controlplane:write",
+                ]
+            },
+            {
+                # Root user of an account (whoever created it). Full control
+                # inside their own account. role:create/update/delete let them
+                # make custom roles and permissions for their account only;
+                # platform roles stay superuser-only. Reads the mini-cloud.
+                "name": "owner",
+                "description": "Account root: full access within its own account",
+                "permissions": [
+                    "api:create", "api:read", "api:update", "api:delete", "api:list",
+                    "user:create", "user:read", "user:update", "user:delete", "user:list",
+                    "key:create", "key:read", "key:update", "key:delete", "key:list",
+                    "role:create", "role:read", "role:update", "role:delete", "role:list", "role:assign",
+                    "secret:create", "secret:read", "secret:update", "secret:delete", "secret:list",
+                    "connector:create", "connector:read", "connector:update", "connector:delete", "connector:list",
+                    "controlplane:read",
                 ]
             },
             {
@@ -97,6 +136,9 @@ async def init_rbac_system(session: AsyncSession, force: bool = False) -> dict:
                 "permissions": [
                     "api:create", "api:read", "api:update", "api:list",
                     "key:create", "key:read", "key:list",
+                    "secret:read", "secret:list",
+                    "connector:create", "connector:read", "connector:update", "connector:list",
+                    "controlplane:read",
                 ]
             },
             {
@@ -153,20 +195,15 @@ async def ensure_rbac_initialized(session: AsyncSession) -> bool:
     try:
         manager = RBACManager(session)
 
-        # Check if at least admin role exists
-        admin_role = await manager.get_role_by_name("admin")
-
-        if not admin_role:
-            logger.info("RBAC not initialized, initializing now...")
-            results = await init_rbac_system(session)
-
-            if results["errors"]:
-                logger.warning(
-                    f"RBAC initialization had errors: {results['errors']}")
-                return False
-
-            return True
-
+        # init_rbac_system is idempotent: it only adds missing permissions
+        # and roles, so running it every start picks up newly added roles.
+        results = await init_rbac_system(session)
+        if results["roles_created"]:
+            logger.info(f"RBAC roles created: {results['roles_created']}")
+        if results["errors"]:
+            logger.warning(
+                f"RBAC initialization had errors: {results['errors']}")
+            return False
         return True
 
     except Exception as e:

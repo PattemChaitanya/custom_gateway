@@ -30,7 +30,9 @@ from app.db.connector import get_db
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models import User
 from app.authorizers.rbac import RBACManager
-from sqlalchemy import select
+from sqlalchemy import func, select
+from fastapi import HTTPException
+from app.rate_limiter.dependencies import management_rate_limit
 
 # cookie security settings (configurable via env)
 SECURE_COOKIES = os.getenv(
@@ -64,6 +66,14 @@ def clear_refresh_cookie(response: Response):
 
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+async def _require_superuser(current_user=Depends(_get_current_user_dep)):
+    """These legacy /auth/users* endpoints span every account: platform
+    superusers only. Account roots use /api/accounts/{id}/members."""
+    from app.api.tenancy import require_superuser
+    require_superuser(current_user, "Managing users across accounts")
+    return current_user
+
 
 
 @router.get("/")
@@ -111,6 +121,7 @@ async def get_me(
             "email": user.email,
             "is_active": user.is_active,
             "is_superuser": user.is_superuser,
+            "account_id": user.account_id,
             "legacy_roles": user.roles,
             "roles": [r.name for r in roles],
             "permissions": list(permissions),
@@ -121,7 +132,7 @@ async def get_me(
 
 
 @router.get("/admin-area")
-async def admin_area(current_user: dict = Depends(require_role('admin'))):
+async def admin_area(current_user: dict = Depends(_require_superuser)):
     # example protected endpoint requiring 'admin' role (superusers bypass checks)
     return {"message": "Welcome to admin area", "email": current_user.get("email")}
 
@@ -130,9 +141,9 @@ async def admin_area(current_user: dict = Depends(require_role('admin'))):
 async def login_route(payload: UserLogin, response: Response, session: AsyncSession = Depends(get_db)):
     # login_user returns {'access_token': ..., 'refresh_token': ...}
     data = await login_user(payload.email, payload.password, session)
-    # if login failed, return directly
+    # if login failed, return 401
     if data.get("error"):
-        return data
+        return JSONResponse(status_code=401, content=data)
     # set refresh token as HttpOnly cookie and return access token in body
     refresh = data.get("refresh_token")
     if refresh:
@@ -226,13 +237,45 @@ async def logout(payload: TokenRefresh | None = None, request: Request = None, r
     return {"message": "User logged out"}
 
 
+EMAIL_TAKEN = "An account with this email already exists. Sign in instead."
+
+
+@router.get("/email-available", dependencies=[Depends(management_rate_limit)])
+async def email_available_route(email: str, session: AsyncSession = Depends(get_db)):
+    """Lets the sign-up form say "already taken" as the email is typed.
+    It tells no more than /register itself does, and is rate limited."""
+    from pydantic import TypeAdapter, EmailStr, ValidationError
+    try:
+        TypeAdapter(EmailStr).validate_python(email.strip())
+    except ValidationError:
+        return {"email": email, "valid": False, "available": False}
+    found = (await session.execute(
+        select(User.id).where(func.lower(User.email) == email.strip().lower())
+    )).first()
+    return {"email": email, "valid": True, "available": found is None}
+
+
 @router.post("/register")
 async def register_route(payload: UserRegister, session: AsyncSession = Depends(get_db)):
-    return await register_user(payload.email, payload.password, session)
+    taken = (await session.execute(
+        select(User.id).where(func.lower(User.email) == payload.email.strip().lower())
+    )).first()
+    if taken:
+        raise HTTPException(status_code=409, detail=EMAIL_TAKEN)
+    result = await register_user(
+        payload.email,
+        payload.password,
+        session,
+        create_account=payload.create_account,
+        account_name=payload.account_name,
+    )
+    if isinstance(result, dict) and result.get("error") == "user_exists":
+        raise HTTPException(status_code=409, detail=EMAIL_TAKEN)
+    return result
 
 
 @router.get("/users/{email}/roles")
-async def get_roles_route(email: str, current_user: dict = Depends(require_role('admin')), session: AsyncSession = Depends(get_db)):
+async def get_roles_route(email: str, current_user: dict = Depends(_require_superuser), session: AsyncSession = Depends(get_db)):
     roles = await get_user_roles(email, session)
     if roles is None:
         return {"error": "not_found"}
@@ -240,7 +283,7 @@ async def get_roles_route(email: str, current_user: dict = Depends(require_role(
 
 
 @router.post("/users/{email}/roles")
-async def set_roles_route(email: str, payload: dict, current_user: dict = Depends(require_role('admin')), session: AsyncSession = Depends(get_db)):
+async def set_roles_route(email: str, payload: dict, current_user: dict = Depends(_require_superuser), session: AsyncSession = Depends(get_db)):
     # payload should contain 'roles' string, e.g. 'admin,editor'
     roles = payload.get('roles')
     if roles is None:
@@ -264,6 +307,6 @@ async def verify_otp_route(payload: OTPVerification, session: AsyncSession = Dep
 
 
 @router.get("/users")
-async def get_users_route(current_user: dict = Depends(require_role('admin')), session: AsyncSession = Depends(get_db)):
+async def get_users_route(current_user: dict = Depends(_require_superuser), session: AsyncSession = Depends(get_db)):
     """Admin-only endpoint that returns a list of users with basic fields."""
     return await list_users(session)

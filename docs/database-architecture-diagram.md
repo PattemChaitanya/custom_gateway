@@ -1,255 +1,127 @@
-# Database Connection Architecture Diagram
+# Database Architecture Diagrams
+
+Companion to [database-refactoring.md](database-refactoring.md), which has the details and the migration list.
+
+---
+
+## Connection fallback
 
 ```
-┌─────────────────────────────────────────────────────────────────────┐
-│                         Application Layer                           │
-│  ┌───────────┐  ┌───────────┐  ┌───────────┐  ┌──────────────┐   │
-│  │ FastAPI   │  │  CRUD     │  │  Router   │  │  Health      │   │
-│  │ Endpoints │  │ Operations│  │  Logic    │  │  Checks      │   │
-│  └─────┬─────┘  └─────┬─────┘  └─────┬─────┘  └──────┬───────┘   │
-│        │              │              │                │            │
-│        └──────────────┴──────────────┴────────────────┘            │
-│                            │                                        │
-│                      Depends(get_db)                               │
-└────────────────────────────┼───────────────────────────────────────┘
-                             │
-                             ▼
-┌─────────────────────────────────────────────────────────────────────┐
-│                    Database Manager Layer                           │
-│  ┌──────────────────────────────────────────────────────────────┐  │
-│  │                    DatabaseManager                            │  │
-│  │  ┌──────────────┐  ┌──────────────┐  ┌──────────────────┐   │  │
-│  │  │ initialize() │  │ get_session()│  │ health_check()   │   │  │
-│  │  └──────────────┘  └──────────────┘  └──────────────────┘   │  │
-│  │                                                               │  │
-│  │  Connection Priority Logic:                                  │  │
-│  │  1. Check DATABASE_URL env var                              │  │
-│  │  2. Try AWS Secrets Manager                                 │  │
-│  │  3. Try AWS env variables                                   │  │
-│  │  4. Fallback to in-memory                                   │  │
-│  └──────────────────────────────────────────────────────────────┘  │
-│                             │                                       │
-│              ┌──────────────┴──────────────┐                       │
-│              ▼                              ▼                       │
-│    ┌──────────────────┐          ┌──────────────────┐             │
-│    │  Primary Path    │          │  Fallback Path   │             │
-│    │  (PostgreSQL)    │          │  (In-Memory)     │             │
-│    └────────┬─────────┘          └────────┬─────────┘             │
-└─────────────┼────────────────────────────┼─────────────────────────┘
-              │                            │
-              ▼                            ▼
-┌─────────────────────────┐  ┌──────────────────────────┐
-│  PostgreSQL Layer       │  │  In-Memory Layer         │
-│                         │  │                          │
-│  ┌───────────────────┐  │  │  ┌────────────────────┐ │
-│  │ SQLAlchemy        │  │  │  │ InMemoryDB         │ │
-│  │ AsyncEngine       │  │  │  │                    │ │
-│  │                   │  │  │  │ - API storage      │ │
-│  │ Connection Pool:  │  │  │  │ - User storage     │ │
-│  │ - size: 5         │  │  │  │ - Token storage    │ │
-│  │ - overflow: 10    │  │  │  │                    │ │
-│  │ - pre_ping: true  │  │  │  │ SimpleNamespace    │ │
-│  │ - recycle: 3600s  │  │  │  │ objects            │ │
-│  │                   │  │  │  │                    │ │
-│  │ SSL/TLS Support   │  │  │  └────────────────────┘ │
-│  └─────────┬─────────┘  │  └──────────────────────────┘
-│            │            │
-│            ▼            │
-│  ┌───────────────────┐  │
-│  │ AWS RDS/Aurora    │  │
-│  │ PostgreSQL        │  │
-│  │                   │  │
-│  │ - Master DB       │  │
-│  │ - Read Replicas   │  │
-│  │ - Encrypted       │  │
-│  └───────────────────┘  │
-└─────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────┐
+│                         FastAPI application                          │
+│   routers · gateway pipeline · RBACManager · MetricsStorage · …      │
+│                                │                                     │
+│                         Depends(get_db)                              │
+└────────────────────────────────┼─────────────────────────────────────┘
+                                 ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│                 DatabaseManager (singleton, db_manager.py)           │
+│                                                                      │
+│   initialize(timeout=15s) tries, in order, and stays on the first:   │
+│                                                                      │
+│   1. PostgreSQL ── URL from progress_sql.get_database_url_from_env() │
+│        │            DATABASE_URL → AWS Secrets Manager → AWS_DB_*    │
+│        │            validate (3s) → asyncpg engine → create_all      │
+│        ▼ fails                                                       │
+│   2. SQLite ───── SQLITE_DB_PATH (gateway.db), own CREATE TABLEs     │
+│        ▼ fails                                                       │
+│   3. In-memory ── nothing persists                                   │
+└──────────────────────────────────────────────────────────────────────┘
+        │                         │                        │
+        ▼                         ▼                        ▼
+┌────────────────┐      ┌──────────────────┐      ┌────────────────┐
+│ PostgreSQL 16  │      │ SQLite file      │      │ InMemoryDB     │
+│ pool 5 (+10)   │      │ SQLiteDB session │      │ dict storage   │
+│ pre_ping, 1h   │      │ mimics           │      │                │
+│ recycle, TLS   │      │ AsyncSession     │      │                │
+│ (local / RDS)  │      │                  │      │                │
+└────────────────┘      └──────────────────┘      └────────────────┘
+ health: healthy         health: healthy           health: degraded
+```
 
+---
 
-Environment Configuration Flow:
-═══════════════════════════════════════════════════════════════
+## Tiered store for hot gateway data
 
-Priority 1: Explicit URL
-┌──────────────────────┐
-│ DATABASE_URL env var │──────► Direct connection
-└──────────────────────┘
+```
+                 put(entity_type, id, value)               get(entity_type, id)
+                            │                                       │
+                            ▼                                       ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│                        TieredStore (tiered_store.py)                      │
+│                                                                           │
+│   write-through: L1 ─► L2 (if up) ─► L3 (if up)                           │
+│   waterfall read: L1 hit? ─no─► L2 hit? ─no─► L3 hit?                     │
+│                     │            │ warm L1        │ warm L1 + L2           │
+│                     ▼            ▼                ▼                        │
+│                  return        return           return                    │
+└───────────────────────────────────────────────────────────────────────────┘
+      │                       │                              │
+┌───────────┐        ┌─────────────────────┐        ┌─────────────────┐
+│ L1 memory │        │ L2 SQLite           │        │ L3 PostgreSQL   │
+│ dict      │        │ tiered_store.db     │◄─sync─►│ system of record│
+└───────────┘        └─────────────────────┘ every  └─────────────────┘
+                                             60s: when L3 is back,
+                                             drain L2 → L3, clear L2
 
-Priority 2: AWS Secrets Manager
-┌──────────────────────┐
-│ AWS_DB_SECRET        │
-│ AWS_SECRET_NAME      │──────► Fetch credentials
-│ AWS_REGION           │        from Secrets Manager
-└──────────────────────┘
+entity types: "instance", "route", "api_key"
+```
 
-Priority 3: AWS Environment Variables
-┌──────────────────────┐
-│ AWS_DB_HOST          │
-│ AWS_DB_NAME          │
-│ AWS_DB_USER          │──────► Build connection URL
-│ AWS_DB_PASSWORD      │
-│ AWS_DB_PORT          │
-│ AWS_REQUIRE_SSL      │
-│ AWS_SSLROOTCERT      │
-└──────────────────────┘
+---
 
-Priority 4: Fallback
-┌──────────────────────┐
-│ No configuration     │──────► Use in-memory storage
-└──────────────────────┘
+## Tenancy in the schema
 
+```
+                         ┌────────────────────────┐
+                         │ accounts               │
+                         │ id, slug, name, plan,  │
+                         │ status, owner_user_id ─┼──────┐
+                         └───────────┬────────────┘      │
+          CASCADE (owned data)       │       SET NULL (history)
+   ┌──────────────┬──────────────┬───┴──────────┬──────────────┬─────────────┐
+   ▼              ▼              ▼              ▼              ▼             ▼
+ apis          api_keys       secrets      environments     users ◄───────┘  audit_logs
+  │ deployments                (unique      (NULL = shared   │               metrics
+  │ auth_policies               per acct)    defaults)       │
+  │ rate_limits                                              └─< user_roles >─ roles
+  │ schemas, pools                                                           │ (NULL = platform,
+ connectors     roles / permissions (custom)                                 │  set = custom)
+ gateway_routes instances (1 per account, 48h)   request_logs (partitioned)  permissions
+```
 
-Connection Lifecycle:
-═══════════════════════════════════════════════════════════════
+---
 
-Application Startup
-       │
-       ▼
-  Initialize DatabaseManager
-       │
-       ▼
-  Try Primary (PostgreSQL)
-       │
-       ├─► Success ──► Create connection pool
-       │                      │
-       │                      ▼
-       │              Validate connection
-       │                      │
-       │                      ▼
-       │              Create session factory
-       │                      │
-       │                      ▼
-       │              Create database tables
-       │                      │
-       │                      ▼
-       │              Mark as using primary
-       │
-       └─► Failure ──► Initialize in-memory DB
-                              │
-                              ▼
-                       Mark as using fallback
-       │
-       ▼
-  Application Running
-       │
-       ├─► Handle requests with get_db()
-       │
-       ├─► Periodic health checks
-       │
-       ▼
-  Application Shutdown
-       │
-       ▼
-  Close connections
-       │
-       ▼
-  Cleanup resources
+## Request path through storage
 
+```
+Console ──HTTP──► FastAPI router ──► require_permission ──► tenant_filter ──► get_db ──► tier 1/2/3
+                         │
+                         └─ /api/instances/{id} ──► TieredStore L1/L2/L3 ──► (miss) DB
 
-Health Check States:
-═══════════════════════════════════════════════════════════════
+Gateway runtime ──boot/reload──► /internal/config/{account_id} ──► DB
+                ──logs─────────► /internal/logs ──► request_logs
+                └─ local SQLite cache of its routes (SQLITE_PATH) for restarts without the control plane
+```
 
-┌─────────────────────────────────────────────────────────┐
-│ HEALTHY (Primary PostgreSQL)                            │
-│ ┌───────────────────────────────────────────────────┐  │
-│ │ Status: healthy                                   │  │
-│ │ Database: postgresql                              │  │
-│ │ Message: Primary database connection is healthy   │  │
-│ │ Using Primary: true                               │  │
-│ └───────────────────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────┘
+---
 
-┌─────────────────────────────────────────────────────────┐
-│ DEGRADED (In-Memory Fallback)                           │
-│ ┌───────────────────────────────────────────────────┐  │
-│ │ Status: degraded                                  │  │
-│ │ Database: in-memory                               │  │
-│ │ Message: Using fallback in-memory storage         │  │
-│ │ Using Primary: false                              │  │
-│ └───────────────────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────┘
+## Startup and shutdown
 
-┌─────────────────────────────────────────────────────────┐
-│ UNHEALTHY (Connection Failed)                           │
-│ ┌───────────────────────────────────────────────────┐  │
-│ │ Status: unhealthy                                 │  │
-│ │ Database: postgresql                              │  │
-│ │ Message: Health check error: [error details]      │  │
-│ │ Using Primary: true (but failing)                 │  │
-│ └───────────────────────────────────────────────────┘  │
-└─────────────────────────────────────────────────────────┘
+```
+lifespan start
+  ├─ require SECRET_KEY
+  ├─ DatabaseManager.initialize()            (PostgreSQL → SQLite → in-memory)
+  ├─ seed default environments (if empty)
+  ├─ seed RBAC permissions + roles (idempotent)
+  ├─ restore mini-cloud state, start control loop
+  ├─ start audit-log retention loop
+  ├─ start instance expiry scheduler (every 5 min)
+  ├─ TieredStore.open() + sync job
+  └─ backend-pool health checker (PostgreSQL only)
 
-
-Module Dependencies:
-═══════════════════════════════════════════════════════════
-
-main.py
-   │
-   └─► db_manager.py (NEW)
-          │
-          ├─► progress_sql.py (REFACTORED)
-          │      │
-          │      ├─► boto3 (optional - AWS Secrets)
-          │      ├─► psycopg2 (optional - validation)
-          │      └─► dotenv (environment loading)
-          │
-          ├─► inmemory.py (ENHANCED)
-          │
-          └─► models.py (UNCHANGED)
-
-connector.py (DEPRECATED - backward compatibility)
-   │
-   └─► db_manager.py
-          │
-          └─► [same as above]
-
-
-Key Components:
-═══════════════════════════════════════════════════════════
-
-DatabaseManager (Singleton)
-├─ Connection Management
-│  ├─ Primary connection (PostgreSQL)
-│  ├─ Fallback connection (In-memory)
-│  └─ Automatic switching
-├─ Health Monitoring
-│  ├─ Connection validation
-│  ├─ Status reporting
-│  └─ Metrics collection
-├─ Session Management
-│  ├─ Session factory
-│  ├─ Context manager
-│  └─ Dependency injection
-└─ Lifecycle Management
-   ├─ Initialization
-   ├─ Reinitialization
-   └─ Cleanup
-
-Progress SQL Utilities
-├─ URL Building
-│  ├─ From environment variables
-│  ├─ From AWS Secrets Manager
-│  └─ Priority resolution
-├─ Validation
-│  ├─ Sync validation (psycopg2)
-│  ├─ Async validation wrapper
-│  └─ SSL certificate handling
-└─ Configuration
-   ├─ Environment loading
-   ├─ SSL setup
-   └─ Connection parameters
-
-In-Memory Database
-├─ Storage
-│  ├─ APIs
-│  ├─ Users
-│  ├─ Tokens
-│  └─ OTPs
-├─ Operations
-│  ├─ CRUD methods
-│  ├─ Transaction stubs
-│  └─ Statistics
-└─ Compatibility
-   ├─ AsyncSession interface
-   ├─ Pydantic support
-   └─ No-op transactions
+lifespan stop
+  ├─ TieredStore.close(), stop expiry scheduler, stop health checker
+  ├─ stop retention + control loops
+  ├─ snapshot mini-cloud state to data/control_plane_state.json
+  └─ DatabaseManager.shutdown()
 ```

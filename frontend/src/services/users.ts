@@ -6,6 +6,8 @@ export interface User {
   is_active: boolean;
   is_superuser: boolean;
   roles?: string;
+  /** Created the account; can't be removed, demoted or deleted. */
+  is_root?: boolean;
   created_at?: string;
 }
 
@@ -14,9 +16,11 @@ export interface UserWithRoles {
   email: string;
   is_active: boolean;
   is_superuser: boolean;
+  account_id?: number | null;
   legacy_roles?: string;
   roles: string[];
   permissions: string[];
+  is_root?: boolean;
   created_at?: string;
 }
 

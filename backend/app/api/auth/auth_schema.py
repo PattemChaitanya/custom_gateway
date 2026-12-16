@@ -1,3 +1,4 @@
+from typing import Optional
 from pydantic import BaseModel, EmailStr
 
 
@@ -9,6 +10,10 @@ class UserLogin(BaseModel):
 class UserRegister(BaseModel):
     email: EmailStr
     password: str
+    # True: create a new account with this user as its root (owner).
+    # False: the user waits until an account's root adds them.
+    create_account: bool = False
+    account_name: Optional[str] = None
 
 
 class PasswordReset(BaseModel):
