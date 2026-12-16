@@ -4,7 +4,6 @@ import { useNavigate } from "react-router-dom";
 import useAuthStore from "../hooks/useAuth";
 import {
   Typography,
-  Alert,
   Box,
   TextField,
   Button,
@@ -18,6 +17,7 @@ import {
 } from "@mui/material";
 import { Visibility, VisibilityOff, Person } from "@mui/icons-material";
 
+import Notice from "../components/Notice";
 export default function Login() {
   const [email, setEmail] = useState(
     atob(localStorage.getItem("-princem") || ""),
@@ -131,11 +131,9 @@ export default function Login() {
           LOGIN
         </Typography>
 
-        {error && (
-          <Alert severity="error" sx={{ mb: 2 }}>
+        <Notice show={error} severity="error" sx={{ mb: 2 }}>
             {error}
-          </Alert>
-        )}
+          </Notice>
 
         <Box
           component="form"

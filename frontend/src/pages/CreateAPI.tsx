@@ -12,8 +12,6 @@ import {
   Stack,
   Paper,
   IconButton,
-  Select,
-  MenuItem,
   Chip,
   List,
   ListItem,
@@ -34,6 +32,7 @@ import MethodDialog from "./CreateAPI/MethodDialog";
 import TypeChangeDialog from "./CreateAPI/TypeChangeDialog";
 import ResourceDetailsPanel from "./CreateAPI/ResourceDetailsPanel";
 
+import Notice from "../components/Notice";
 type Method = {
   type: string;
   authorization: string;
@@ -590,14 +589,13 @@ export default function CreateAPI() {
         </Alert>
       )}
 
-      {success && (
-        <Alert
+      <Notice show={success} duration={10000}
           severity="success"
           action={
             <Box>
               <Button
                 size="small"
-                onClick={() => navigate(`/apis/${success.id}`)}
+                onClick={() => navigate(`/apis/${success?.id}`)}
               >
                 View API
               </Button>
@@ -609,14 +607,11 @@ export default function CreateAPI() {
           sx={{ mb: 2 }}
         >
           API {editId ? "updated" : "created"} successfully.
-        </Alert>
-      )}
+        </Notice>
 
-      {error && (
-        <Alert severity="error" sx={{ mb: 2 }}>
+      <Notice show={error} severity="error" sx={{ mb: 2 }}>
           {error}
-        </Alert>
-      )}
+        </Notice>
 
       <Box component="form" onSubmit={handleCreate}>
         <Grid container spacing={3}>

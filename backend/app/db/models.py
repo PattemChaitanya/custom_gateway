@@ -1,4 +1,4 @@
-from sqlalchemy import CheckConstraint, Column, Integer, String, Boolean, DateTime, ForeignKey, func, JSON, Text, UniqueConstraint, Enum as SAEnum
+from sqlalchemy import CheckConstraint, Column, Integer, String, Boolean, DateTime, ForeignKey, func, JSON, Text, UniqueConstraint, Enum as SAEnum, Index, text
 from sqlalchemy.orm import relationship
 from sqlalchemy.orm import declarative_base
 from sqlalchemy.ext.hybrid import hybrid_property
@@ -31,6 +31,11 @@ class Account(Base):
     name = Column(String(255), nullable=False)
     plan = Column(String(50), nullable=False, default="free")
     status = Column(String(50), nullable=False, default="active", index=True)
+    # The user who created the account (its root). They can't be removed,
+    # demoted, deactivated or deleted by anyone, themselves included. Plain
+    # integer rather than a FK: users already point at accounts, and a
+    # second FK the other way would make the two tables a cycle.
+    owner_user_id = Column(Integer, nullable=True, index=True)
     # Optional metadata (contact email, billing info, etc.)
     metadata_json = Column(JSON, name="metadata", nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
@@ -112,6 +117,10 @@ class API(Base):
         "users.id", ondelete="SET NULL"), nullable=True, index=True)
     # Lifecycle status: draft | active | deprecated
     status = Column(String, nullable=False, default="draft", index=True)
+    # Space-separated HTTP methods from config.routes, e.g. "GET POST".
+    # Denormalised from the JSON config so the APIs list can search and
+    # index by method; kept in sync by crud.create_api / update_api.
+    methods = Column(String, nullable=True, index=True)
     # optional API type (rest/graphql) stored as a simple string for quick queries
     type = Column(String, nullable=True)
     # resource column can store structured resource metadata (JSON)
@@ -121,18 +130,20 @@ class API(Base):
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
 
     account = relationship("Account", back_populates="apis")
+    # Ordered oldest first: the gateway enforces the first auth policy, schema
+    # and backend pool, and every rate limit.
     schemas = relationship("Schema", back_populates="api",
-                           cascade="all, delete-orphan")
+                           cascade="all, delete-orphan", order_by="Schema.id")
     auth_policies = relationship(
-        "AuthPolicy", back_populates="api", cascade="all, delete-orphan")
+        "AuthPolicy", back_populates="api", cascade="all, delete-orphan", order_by="AuthPolicy.id")
     rate_limits = relationship(
-        "RateLimit", back_populates="api", cascade="all, delete-orphan")
+        "RateLimit", back_populates="api", cascade="all, delete-orphan", order_by="RateLimit.id")
     connectors = relationship(
         "Connector", back_populates="api", cascade="all, delete-orphan")
     deployments = relationship(
         "APIDeployment", back_populates="api", cascade="all, delete-orphan")
     backend_pools = relationship(
-        "BackendPool", back_populates="api", cascade="all, delete-orphan")
+        "BackendPool", back_populates="api", cascade="all, delete-orphan", order_by="BackendPool.id")
 
 
 class Schema(Base):
@@ -205,6 +216,10 @@ class Connector(Base):
     name = Column(String, nullable=False, index=True)
     type = Column(String, nullable=False)  # e.g. 'http', 'lambda', 'kafka'
     config = Column(JSON, nullable=True)
+    # Owning account (tenant). NULL only for connectors made before
+    # accounts existed; those are visible to superusers only.
+    account_id = Column(Integer, ForeignKey(
+        "accounts.id", ondelete="CASCADE"), nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
 
@@ -408,23 +423,44 @@ class Backend(Base):
 
 class Permission(Base):
     __tablename__ = "permissions"
+    __table_args__ = (
+        Index("uq_permissions_platform_name", "name", unique=True,
+              postgresql_where=text("account_id IS NULL"), sqlite_where=text("account_id IS NULL")),
+        Index("uq_permissions_account_name", "account_id", "name", unique=True,
+              postgresql_where=text("account_id IS NOT NULL"), sqlite_where=text("account_id IS NOT NULL")),
+    )
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
-    name = Column(String, nullable=False, unique=True, index=True)
+    # Unique among platform permissions, and within one account
+    # (partial unique indexes, see migration 0014)
+    name = Column(String, nullable=False, index=True)
     # e.g., 'api', 'user', 'key'
     resource = Column(String, nullable=False, index=True)
     # e.g., 'create', 'read', 'update', 'delete'
     action = Column(String, nullable=False, index=True)
     description = Column(Text, nullable=True)
+    # NULL = platform-owned (seeded, shared by every account, superusers edit).
+    # Set = a custom one that belongs to that account only.
+    account_id = Column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 
 class Role(Base):
     __tablename__ = "roles"
+    __table_args__ = (
+        Index("uq_roles_platform_name", "name", unique=True,
+              postgresql_where=text("account_id IS NULL"), sqlite_where=text("account_id IS NULL")),
+        Index("uq_roles_account_name", "account_id", "name", unique=True,
+              postgresql_where=text("account_id IS NOT NULL"), sqlite_where=text("account_id IS NOT NULL")),
+    )
 
     id = Column(Integer, primary_key=True, index=True, autoincrement=True)
-    name = Column(String, nullable=False, unique=True, index=True)
+    # Unique among platform roles, and within one account (migration 0014)
+    name = Column(String, nullable=False, index=True)
     description = Column(Text, nullable=True)
+    # NULL = platform-owned (seeded, shared by every account, superusers edit).
+    # Set = a custom one that belongs to that account only.
+    account_id = Column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=True, index=True)
     # List of permission IDs or names
     permissions = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())

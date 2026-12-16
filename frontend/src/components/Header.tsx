@@ -1,9 +1,8 @@
-import { Link } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import useAuthStore from "../hooks/useAuth";
 import { logout } from "../services/auth";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import AppBar from "@mui/material/AppBar";
-import { SIDEBAR_WIDTH } from "./Sidebar";
 import Toolbar from "@mui/material/Toolbar";
 import Typography from "@mui/material/Typography";
 import IconButton from "@mui/material/IconButton";
@@ -42,9 +41,17 @@ export default function Header() {
   const [anchorEl, setAnchorEl] = useState<null | HTMLElement>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
 
+  // Clicking the avatar while the menu is open closes it
   const handleOpen = (e: React.MouseEvent<HTMLElement>) =>
-    setAnchorEl(e.currentTarget);
+    setAnchorEl((cur) => (cur ? null : e.currentTarget));
   const handleClose = () => setAnchorEl(null);
+
+  // Never leave the menu or drawer open across a page change
+  const { pathname } = useLocation();
+  useEffect(() => {
+    setAnchorEl(null);
+    setDrawerOpen(false);
+  }, [pathname]);
 
   const apiUrl = (() => {
     try {
@@ -137,6 +144,9 @@ export default function Header() {
               onClick={handleOpen}
               size="small"
               aria-label="user menu"
+              aria-haspopup="menu"
+              aria-expanded={Boolean(anchorEl)}
+              aria-controls={anchorEl ? "user-menu" : undefined}
               sx={{ ml: 1 }}
             >
               <Avatar sx={{ width: 32, height: 32 }}>
@@ -147,14 +157,22 @@ export default function Header() {
             </IconButton>
 
             <Menu
+              id="user-menu"
               anchorEl={anchorEl}
               open={Boolean(anchorEl)}
               onClose={handleClose}
+              // The default scroll lock hides the page scrollbar, which makes
+              // the fixed top bar (and this avatar) jump sideways by its width
+              // on every open/close. Keep the page as it is instead.
+              disableScrollLock
+              disableRestoreFocus
               anchorOrigin={{ vertical: "bottom", horizontal: "right" }}
               transformOrigin={{ vertical: "top", horizontal: "right" }}
             >
               <Box
-                sx={{ px: 2, py: 1, borderBottom: 1, borderColor: "divider" }}
+                component="li"
+                role="none"
+                sx={{ px: 2, py: 1, borderBottom: 1, borderColor: "divider", listStyle: "none" }}
               >
                 <Typography variant="body2" fontWeight="bold">
                   {profile?.email}

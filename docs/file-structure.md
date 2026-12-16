@@ -1,17 +1,23 @@
 # File Structure
 
-This document reflects the **actual layout** of the repository as built.
+The actual layout of the repository. For what each part does at runtime, see [gateway-data-plane.md](gateway-data-plane.md) and [multi-tenancy-and-accounts.md](multi-tenancy-and-accounts.md).
 
 ---
 
 ## Root
 
 ```
-custom_gateway/
-├── backend/              # FastAPI application
-├── frontend/             # React + TypeScript SPA
-├── docs/                 # Architecture and RBAC documentation
-├── docker-compose.yml    # One-command local stack
+Gateway management/
+├── backend/                  # FastAPI control plane + legacy /gw data plane (Python 3.13)
+├── frontend/                 # React + TypeScript + MUI console (Vite)
+├── gateway-runtime/          # Per-account Node.js/Express gateway, run as a Docker container
+├── docs/                     # This documentation
+├── scripts/                  # deploy.sh, ec2-setup.sh (EC2 deployment helpers)
+├── design-interview/         # Design notes
+├── .claude/launch.json       # Dev-server launch configs (backend, frontend, gateway-runtime)
+├── docker-compose.yml        # Local stack: postgres, redis, backend, frontend (+ runtime image build)
+├── docker-compose.prod.yml   # Production compose
+├── version.md                # V1 / V2 / V3 roadmap
 └── README.md
 ```
 
@@ -22,287 +28,186 @@ custom_gateway/
 ```
 backend/
 ├── app/
-│   ├── main.py                  # FastAPI app factory, router registration, lifespan hooks
-│   ├── logging_config.py        # structlog + stdlib JSON logging
+│   ├── main.py                    # App factory: lifespan (DB init, RBAC seed, schedulers), middleware, routers
+│   ├── logging_config.py          # structlog + stdlib JSON logging
 │   │
-│   ├── api/                     # HTTP route handlers
-│   │   ├── apis/                # API CRUD + sub-resources (deployments, auth-policies,
-│   │   │                        #   rate-limits, schemas, backend-pools)
-│   │   ├── auth/                # register, login, refresh, logout, OTP, /me
-│   │   ├── mini_cloud.py        # ~40 control-plane endpoints (requires controlplane:read)
-│   │   ├── keys/                # API key CRUD
-│   │   ├── secrets.py           # Secret CRUD (Fernet-encrypted)
-│   │   ├── connectors.py        # Connector CRUD + test-connection
-│   │   ├── authorizers.py       # Role/permission management
-│   │   ├── admin.py             # Admin user management
-│   │   └── user.py              # User profile + permission listing
+│   ├── api/                       # Management API (control plane)
+│   │   ├── tenancy.py             # Account-isolation helpers: tenant_filter, ensure_same_account, roles
+│   │   ├── accounts.py            # /api/accounts: CRUD, usage, members (add/role/remove)
+│   │   ├── auth/                  # /auth: register (incl. "create my own account"), login, refresh,
+│   │   │                          #   logout, OTP/email codes, /auth/me, email-available
+│   │   │   └── auth_dependency.py # get_current_user + the account-membership gate
+│   │   ├── user.py                # /user: list, me, get, update, delete (account-scoped)
+│   │   ├── authorizers.py         # /api/authorizers: roles, permissions, user-role assignment
+│   │   ├── apis/                  # /apis: API CRUD + search, and sub-routers:
+│   │   │   ├── router.py          #   list (?q= search), create, get, update, delete
+│   │   │   ├── crud.py            #   queries, search_terms(), methods column upkeep
+│   │   │   ├── _helpers.py        #   get_api_or_404(db, api_id, account_id)
+│   │   │   ├── deployment_router.py   # /apis/{id}/deployments, /status
+│   │   │   ├── auth_policy_router.py  # /apis/{id}/auth-policies
+│   │   │   ├── rate_limit_router.py   # /apis/{id}/rate-limits
+│   │   │   ├── schema_router.py       # /apis/{id}/schemas
+│   │   │   └── lb_router.py           # /apis/{id}/backend-pools
+│   │   ├── keys/router.py         # /api/keys + /api/keys/environments (the live keys router)
+│   │   ├── keys.py                # Older keys module; shadowed by the keys/ package, not served
+│   │   ├── secrets.py             # /api/secrets (Fernet-encrypted, per-account names)
+│   │   ├── connectors.py          # /api/connectors + /test
+│   │   ├── gateway_routes.py      # /api/gateway-routes: runtime route table, triggers hot reload
+│   │   ├── instances.py           # /api/instances/{account_id}: runtime container status + TTL
+│   │   ├── request_logs.py        # /api/request-logs (+ /summary) for the Metrics page
+│   │   ├── internal.py            # /internal/config, /internal/logs (called by runtimes, X-Account-Secret)
+│   │   ├── audit_logs.py          # /api/audit-logs + retention loop
+│   │   ├── admin.py               # /api/admin/init-rbac, /rbac-status
+│   │   └── mini_cloud.py          # /mini-cloud/* (requires controlplane:read)
 │   │
-│   ├── gateway/                 # Proxy pipeline (data plane)
-│   │   ├── router.py            # Catch-all /gw/{api_id}/{path} — 9-step pipeline
-│   │   ├── pipeline.py          # enforce_auth, enforce_rate_limit, enforce_schema_validation
-│   │   ├── proxy.py             # httpx pooled async proxy, hop-by-hop stripping
-│   │   ├── resolver.py          # Target URL resolution (mini-cloud → LB pool → deployment → static)
-│   │   └── secret_injector.py   # ${secret:name} placeholder resolution
+│   ├── gateway/                   # Data plane (FastAPI side)
+│   │   ├── router.py              # /gw/{account_slug}/{api_id}/{path} and legacy /gw/{api_id}/{path}
+│   │   ├── pipeline.py            # enforce_auth / api-key rpm / rate limit / body size / schema
+│   │   ├── resolver.py            # Account + API lookup, lifecycle, target URL resolution
+│   │   ├── proxy.py               # Pooled httpx proxy + per-target circuit breakers
+│   │   ├── secret_injector.py     # ${secret:name} resolution for connectors
+│   │   ├── metering.py            # Plan quotas (free/pro/enterprise), usage recording
+│   │   ├── instance_manager.py    # Docker SDK: provision / deprovision runtime containers
+│   │   ├── expiry_scheduler.py    # APScheduler job reaping instances past their 48h TTL
+│   │   └── reload.py              # POST {gateway_url}/internal/reload after route changes
 │   │
-│   ├── control_plane/           # Mini-cloud simulation
-│   │   ├── discovery.py         # ServiceRegistry — TTL heartbeats, 3 routing strategies
-│   │   ├── scheduler.py         # Job queue — UUID keys, leases, DLQ, backoff
-│   │   ├── autoscaler.py        # Signal-driven autoscaler (queue_depth + latency_p95)
-│   │   ├── runtime.py           # Module singletons, snapshot/restore, control loop tick
-│   │   ├── policies.py          # JSON policy config — hot-reload without restart
-│   │   ├── failure_injection.py # 4 chaos helpers (stale heartbeat, crash, slow, burst)
-│   │   └── contracts.py         # Typed platform contract (guarantees + tradeoffs)
+│   ├── storage/                   # Tiered key/value store for hot entities
+│   │   ├── tiered_store.py        # L1 → L2 → L3 waterfall reads, write-through, L2→L3 sync job
+│   │   ├── memory_store.py        # L1: in-process dict
+│   │   ├── sqlite_store.py        # L2: local SQLite (TIERED_SQLITE_PATH)
+│   │   ├── postgres_store.py      # L3: PostgreSQL
+│   │   └── backend.py             # StorageBackend protocol
 │   │
-│   ├── authorizers/             # RBAC
-│   │   ├── rbac.py              # RBACManager, require_permission(), require_role()
-│   │   ├── middleware.py        # Register authorization middleware
-│   │   └── init.py              # Seed default roles + permissions on startup
+│   ├── control_plane/             # Mini-cloud simulation (see mini-cloud-platform-contract.md)
+│   │   ├── discovery.py           # ServiceRegistry: TTL heartbeats, routing strategies
+│   │   ├── scheduler.py           # Job queue: leases, retries with backoff, DLQ
+│   │   ├── autoscaler.py          # queue_depth + latency_p95 driven, cooldown + hysteresis
+│   │   ├── runtime.py             # Singletons, snapshot/restore, control-loop tick
+│   │   ├── policies.py            # Hot-reloadable JSON policy (config/policies.v1.json)
+│   │   ├── failure_injection.py   # Chaos helpers
+│   │   └── contracts.py           # Typed platform contract served at /mini-cloud/contract
 │   │
-│   ├── rate_limiter/            # Production Redis-backed rate limiting
-│   │   ├── algorithms.py        # FixedWindow, SlidingWindow, TokenBucket (async Redis)
-│   │   ├── manager.py           # DB CRUD for RateLimit records
-│   │   └── middleware.py        # FastAPI middleware registration
+│   ├── authorizers/               # RBAC used by every router
+│   │   ├── rbac.py                # RBACManager, require_permission(), require_role()
+│   │   ├── init.py                # Default permissions + roles, seeded idempotently at startup
+│   │   ├── middleware.py          # Authorization middleware registration
+│   │   └── policies.py            # PolicyEngine (ABAC helpers)
+│   ├── authorization/             # Older RBAC/ABAC helpers (abac.py, decorators.py)
 │   │
-│   ├── rate_limiting/           # DEPRECATED — test-only in-memory strategies
-│   │   └── strategies.py        # Synchronous shims for unit tests; do not use in app code
+│   ├── rate_limiter/              # Production rate limiting
+│   │   ├── algorithms.py          # FixedWindow, SlidingWindow, TokenBucket (Redis, in-memory fallback)
+│   │   ├── dependencies.py        # management_rate_limit dependency (MGMT_RATE_LIMIT)
+│   │   ├── manager.py             # RateLimit row CRUD
+│   │   └── middleware.py          # Global limit middleware
+│   ├── rate_limiting/             # DEPRECATED: test-only shims
 │   │
-│   ├── load_balancer/           # Production load balancing
-│   │   ├── algorithms.py        # RoundRobin, LeastConnections, Weighted
-│   │   ├── pool.py              # BackendPoolManager (DB-backed)
-│   │   └── health.py            # HealthChecker (httpx)
+│   ├── load_balancer/             # algorithms.py, pool.py (BackendPoolManager), health.py
+│   ├── load_balancing/            # DEPRECATED: compatibility wrappers for old tests
 │   │
-│   ├── load_balancing/          # DEPRECATED — test-only compatibility wrappers
-│   │   └── algorithms.py        # Thin wrappers around load_balancer/ for legacy test imports
-│   │
-│   ├── security/
-│   │   ├── encryption.py        # Fernet encrypt/decrypt, PBKDF2 key derivation
-│   │   ├── secrets.py           # SecretsManager (store, rotate, decrypt)
-│   │   └── api_keys.py          # Salted SHA-256 hashing, constant-time compare
-│   │
-│   ├── metrics/
-│   │   ├── prometheus.py        # Prometheus counters/histograms
-│   │   ├── middleware.py        # X-Response-Time header, request counting
-│   │   └── storage.py           # MetricsStorage — DB-backed Metric rows, summary queries
-│   │
-│   ├── logging/
-│   │   ├── audit.py             # AuditLogger — writes AuditLog rows per action
-│   │   ├── db_handler.py        # Python logging.Handler → DB
-│   │   └── cleanup.py           # Scheduled cleanup of old logs and metrics
-│   │
-│   ├── validation/
-│   │   ├── validators.py        # Path param, query param, XSS, SQL injection detection
-│   │   ├── sanitizers.py        # HTML/SQL/NoSQL sanitization
-│   │   └── middleware.py        # Body size limit, JSON depth, header sanitization
-│   │
-│   ├── connectors/
-│   │   ├── database.py          # AsyncPostgreSQL connector (asyncpg pool)
-│   │   └── manager.py           # ConnectorManager CRUD + test_connection()
+│   ├── security/                  # encryption.py (Fernet), secrets.py, api_keys.py (salted SHA-256)
+│   ├── metrics/                   # prometheus.py, middleware.py, storage.py (MetricsStorage)
+│   ├── logging/                   # audit.py, db_handler.py, cleanup.py
+│   ├── middleware/                # audit.py, request_id.py, request_logging.py
+│   ├── validation/                # validators.py, sanitizers.py, middleware.py (body size, depth)
+│   ├── connectors/                # database.py, queue.py, storage.py, manager.py
 │   │
 │   └── db/
-│       ├── models.py            # 17 SQLAlchemy models
-│       ├── connector.py         # 4-level connection fallback (PG → Secrets Manager → SQLite → memory)
-│       └── progress_sql.py      # Migration state tracking
+│       ├── models.py              # SQLAlchemy models (Account, User, API, Role, Instance, …)
+│       ├── db_manager.py          # DatabaseManager: PostgreSQL → SQLite → in-memory
+│       ├── connector.py           # get_db dependency (compat layer over DatabaseManager)
+│       ├── progress_sql.py        # Building/validating the PostgreSQL URL from env / AWS
+│       ├── sqlite_db.py           # SQLite fallback session
+│       ├── inmemory.py            # In-memory fallback session
+│       └── session_utils.py       # resolve_session helper
 │
-├── alembic/                     # 7 migration versions
-├── config/
-│   └── policies.v1.json         # Hot-reloadable gateway routing policies
-├── data/
-│   └── control_plane_state.json # Control-plane snapshot (written on shutdown)
-├── tests/                       # 35 test files
-├── scripts/                     # seed_rbac.py, generate_env.py, cleanup scripts
-├── requirements.txt
-├── alembic.ini
-└── Dockerfile
+├── alembic/versions/              # 0001 … 0014 (see database-refactoring.md)
+├── config/policies.v1.json        # Mini-cloud routing policy (hot-reloaded)
+├── data/control_plane_state.json  # Mini-cloud snapshot, written on shutdown
+├── scripts/                       # seed_rbac.py, generate_env.py, cleanup_logs.py,
+│                                  #   cleanup_refresh_tokens.py, verify_installation.py, …
+├── tests/                         # 35 pytest modules + conftest.py
+├── requirements.txt, pytest.ini, alembic.ini, Dockerfile
+└── README.md, TESTING.md, SSH_TUNNEL_SETUP.md, TUNNEL_QUICKSTART.md
+```
+
+Local artefacts you may see but should not commit: `gateway.db*`, `tiered_store.db`, `test_audit_storage.db*`, `_debug_output.txt`, `_filter_out.txt`.
+
+---
+
+## Gateway runtime (`gateway-runtime/`)
+
+One container per account, started by `instance_manager.py`. TypeScript, compiled to `dist/`.
+
+```
+gateway-runtime/src/
+├── index.ts               # Boot: load config, build routes, start log flusher, 48h self-termination
+├── boot.ts                # GET /internal/config/{account_id} from the control plane (SQLite fallback)
+├── config.ts              # Env: ACCOUNT_ID, GATEWAY_PORT, REDIS_URL, CONTROL_PLANE_URL,
+│                          #   ACCOUNT_SECRET, SQLITE_PATH
+├── routeRegistry.ts       # Swappable Express router rebuilt on every reload
+├── internal/health.ts     # GET  /internal/health
+├── internal/reload.ts     # POST /internal/reload (X-Account-Secret)
+├── middleware/            # auth.ts, rateLimit.ts (Redis sorted-set sliding window),
+│                          #   validate.ts (Ajv), sanitize.ts, proxy.ts
+├── logger/logBuffer.ts    # Batches request logs to POST /internal/logs
+├── storage/               # memory.ts (L1), sqlite.ts (L2), index.ts
+├── redisClient.ts
+└── types.ts
 ```
 
 ---
 
-## Frontend (`frontend/`)
+## Frontend (`frontend/src/`)
 
 ```
-frontend/
-├── src/
-│   ├── pages/
-│   │   ├── Login.tsx / Register.tsx / ResetPassword.tsx / VerifyOtp.tsx
-│   │   ├── Dashboard.tsx        # Stats cards + status distribution bar (live from /metrics/summary)
-│   │   ├── Routes.tsx           # API list page
-│   │   ├── APIDetail.tsx        # Tabbed: deployments, auth-policies, rate-limits, schemas, backend-pools
-│   │   ├── CreateAPI.tsx        # Create / edit form
-│   │   ├── APIKeys.tsx          # API key CRUD
-│   │   ├── Secrets.tsx          # Secret CRUD + decrypt/rotate dialogs
-│   │   ├── AuditLogs.tsx        # Filtered paginated audit log table
-│   │   ├── Connectors.tsx       # Connector CRUD + test-connection
-│   │   ├── Authorizers.tsx      # Role/permission management
-│   │   ├── Environments.tsx     # Environment CRUD
-│   │   └── MiniCloud.tsx        # Control-plane panel (registry, scheduler, autoscaler, policies, chaos)
-│   │
-│   ├── components/
-│   │   ├── PageWrapper.tsx      # Consistent layout wrapper
-│   │   ├── ProtectedRoute.tsx   # Redirects unauthenticated users
-│   │   ├── PermissionGuard.tsx  # RBAC-conditional rendering
-│   │   └── Skeletons.tsx        # TableSkeleton, StatCardsSkeleton
-│   │
-│   ├── services/                # Typed axios API clients
-│   │   ├── api.ts               # Axios instance + auth interceptor
-│   │   ├── apis.ts              # API CRUD + all sub-resources
-│   │   ├── auth.ts              # login, register, logout, refresh, me
-│   │   ├── apiKeys.ts           # list, generate, revoke
-│   │   ├── auditLogs.ts         # list with filters, stats
-│   │   ├── authorizers.ts       # CRUD
-│   │   ├── connectors.ts        # list, create, update, delete, test
-│   │   ├── metrics.ts           # getMetricsSummary()
-│   │   ├── miniCloud.ts         # All ~40 control-plane endpoints
-│   │   ├── secrets.ts           # list, create, rotate, view, delete
-│   │   └── users.ts             # list, roles
-│   │
-│   └── hooks/
-│       ├── useAuth.ts           # Zustand auth store
-│       └── useQueryCache.ts     # Local fetch cache + refetch
-│
-├── Dockerfile                   # Multi-stage: Vite build → nginx serve
-└── nginx.conf                   # SPA fallback + /api/ proxy to backend
+src/
+├── AppRoutes.tsx               # Route table (public pages + ProtectedRoute group)
+├── pages/
+│   ├── Home, Login, Register, ResetPassword, VerifyOtp
+│   │                            # Register has the "root user of your own account" checkbox
+│   ├── Dashboard.tsx            # Stats, status distribution, quota card, instance card
+│   ├── Routes.tsx               # /apis list with debounced search (?q=)
+│   ├── CreateAPI.tsx + CreateAPI/   # Create/edit form; resource + method dialogs
+│   ├── APIDetail.tsx + apiDetail/validation.ts
+│   │                            # Tabs (in ?tab=): deployments, auth policies, rate limits,
+│   │                            #   schemas, backend pools
+│   ├── APIKeys, Secrets, Environments, Connectors
+│   ├── Authorizers.tsx + Authorizers/   # Roles, permissions, user-role dialogs
+│   ├── Users.tsx                # Users of your account (all users for a superuser)
+│   ├── AccountSettings.tsx      # /account: your account, usage meter, members
+│   ├── Accounts.tsx             # /accounts: all accounts (superuser)
+│   ├── AuditLogs, Metrics, MiniCloud
+├── components/
+│   ├── ProtectedRoute.tsx       # Auth redirect + "not a member of any account yet" screen
+│   ├── AccountMembers.tsx       # Add/change/remove account members
+│   ├── AppBreadcrumbs.tsx       # Breadcrumbs from the URL (API names, tabs)
+│   ├── Notice.tsx               # Auto-dismissing Alert
+│   ├── Header, Sidebar, PageWrapper, PermissionGuard, Skeletons, ThemeToggle, ApiList
+├── hooks/
+│   ├── useAuth.ts               # Zustand auth store (profile incl. account_id)
+│   ├── usePermissions.ts        # hasPermission / hasRole / isSuperuser
+│   ├── useQueryCache.ts         # Fetch cache + refetch
+│   ├── useTabParam.ts           # Selected tab kept in ?tab=<slug>
+│   └── useDebouncedValue.ts
+├── services/                    # Typed axios clients: api, auth, accounts, apis, apiKeys, secrets,
+│                                #   connectors, authorizers, users, auditLogs, metrics, miniCloud
+├── contexts/ThemeContext.tsx
+├── mocks/                       # MSW handlers for tests
+└── __tests__/                   # Vitest + Testing Library (11 files)
 ```
 
 ---
 
-## Test Layout (`backend/tests/`)
+## Backend test layout (`backend/tests/`)
 
-| Category | Files | What is tested |
-|---|---|---|
-| Gateway e2e | `test_e2e_gateway.py` | Full 10-phase pipeline via in-process ASGI client |
-| Mini-cloud | `test_mini_cloud_*.py` (14 files) | Registry TTL, scheduler DLQ, autoscaler signals, chaos invariants, SLO simulation, state durability |
-| Auth | `test_auth.py`, `test_auth_expiry.py`, `test_mobile_otp.py`, `test_refresh_pruning.py` | Register/login/OTP/token expiry |
-| RBAC | `test_authorization.py` | Role/permission assignment and enforcement |
-| Rate limiting | `test_rate_limiting.py` | Algorithm correctness (FixedWindow, SlidingWindow, TokenBucket) |
-| Load balancing | `test_load_balancing.py` | RoundRobin, LeastConnections, Weighted selection |
-| Security | `test_api_keys.py`, `test_secrets.py` | Hashing, encryption, CRUD |
-| Observability | `test_audit_logging.py`, `test_metrics.py` | DB persistence |
-| Integration | `test_api_crud.py`, `test_api_integration.py`, `test_connectors.py` | HTTP CRUD routes |
-
----
-
-## 📁 Root Structure
-
-```bash
-monorepo/
-│── backend/              # Python backend (monolithic core)
-│── frontend/             # React/Next.js frontend
-│── docs/                 # Documentation (architecture, ADRs, API contracts)
-│── scripts/              # Automation scripts (setup, CI/CD helpers)
-│── tests/                # Centralized integration/e2e tests
-│── configs/              # Configurations shared across backend & frontend
-│── .github/              # GitHub workflows & actions (CI/CD)
-│── .gitignore
-│── requirements.txt      # Backend Python dependencies
-│── package.json          # Frontend dependencies (if standalone React/Next.js)
-│── README.md             # Project overview
-│── FILE_STRUCTURE.md     # This document
-```
-
----
-
-## 🐍 Backend Structure (Python Monolith)
-
-```bash
-backend/
-│── app/                  # Core application code
-│   ├── __init__.py
-│   ├── main.py           # Entry point
-│   ├── api/              # REST endpoints / Controllers
-│   ├── services/         # Business logic layer
-│   ├── models/           # Database models / ORM
-│   ├── schemas/          # Pydantic/Marshmallow schemas (validation)
-│   ├── repositories/     # Data access layer (DB queries)
-│   ├── utils/            # Helper functions
-│   └── middlewares/      # Request/response middlewares
-│
-│── config/               # Environment configs (dev, prod, test)
-│   ├── settings.py
-│   └── logging.py
-│
-│── migrations/           # DB migration scripts
-│── tests/                # Unit tests (backend-specific)
-│── requirements/         # Split dependency files (base, dev, prod)
-│── Dockerfile            # Backend Docker config
-```
-
-### ✅ Notes:
-
-* **`api/`** → Handles routing, maps HTTP requests to services.
-* **`services/`** → Business logic, independent of DB.
-* **`repositories/`** → DB operations, keeps persistence separate.
-* **`schemas/`** → Ensures request/response validation.
-* **`middlewares/`** → For auth, logging, request validation.
-
----
-
-## ⚛️ Frontend Structure (React/Next.js)
-
-```bash
-frontend/
-│── public/               # Static assets (images, fonts, icons)
-│── src/
-│   ├── components/       # Reusable UI components
-│   ├── pages/            # Page-level components (Next.js: routing)
-│   ├── layouts/          # Page layouts
-│   ├── hooks/            # Custom React hooks
-│   ├── contexts/         # Global state/context API
-│   ├── services/         # API calls (fetch/Axios)
-│   ├── utils/            # Utility functions
-│   ├── styles/           # CSS/SCSS/Tailwind files
-│   └── tests/            # Unit tests (Jest/RTL)
-│
-│── next.config.js        # Next.js config (if using Next.js)
-│── vite.config.js        # Vite config (if using Vite)
-│── package.json
-│── tsconfig.json         # TypeScript config (if applicable)
-```
-
-### ✅ Notes:
-
-* **`components/`** → Shared building blocks (buttons, inputs, modals).
-* **`pages/`** → Each file becomes a route (Next.js) or router mapping (CRA/Vite).
-* **`services/`** → Keeps API logic separated from UI.
-* **`contexts/`** → For global state management.
-* **`layouts/`** → Defines global layouts (header/footer/sidebar).
-
----
-
-## 🧪 Centralized Tests
-
-```bash
-tests/
-│── e2e/                  # End-to-end tests (Cypress/Playwright)
-│── integration/          # Tests that span backend & frontend
-│── performance/          # Load/performance testing scripts
-```
-
----
-
-## ⚙️ Configurations
-
-```bash
-configs/
-│── nginx/                # Reverse proxy configs
-│── docker/               # Docker Compose, multi-stage builds
-│── env/                  # .env.example files for environments
-│── monitoring/           # Grafana/Prometheus configs
-```
-
----
-
-## 🚀 Deployment
-
-* **Backend** → Deployed as a containerized Python app (Docker + Gunicorn + Nginx).
-* **Frontend** → Built & deployed as static files (served via Nginx/CDN).
-* **CI/CD** → GitHub Actions pipeline inside `.github/workflows`.
-
----
-
-## 🔑 Key Takeaways
-
-* Single repo (**monorepo**) → Easier coordination between frontend & backend.
-* **Clear separation** inside backend (api, services, repos, models).
-* **Frontend isolated** but still part of repo.
-* **Shared configs & docs** at root for collaboration.
-* **Centralized testing** ensures backend + frontend integration stability.
+| Area | Files |
+|---|---|
+| Gateway end-to-end | `test_e2e_gateway.py` |
+| Mini-cloud | `test_mini_cloud_*.py` (12), `test_scheduler_autoscaler.py`, `test_control_plane_persistence.py` |
+| Auth | `test_auth.py`, `test_auth_expiry.py`, `test_mobile_otp.py`, `test_refresh_pruning.py` |
+| RBAC | `test_authorization.py`, `test_rbac.py` |
+| Rate limiting / LB | `test_rate_limiting.py`, `test_load_balancing.py` |
+| Security | `test_api_keys.py`, `test_secrets.py`, `test_validation.py` |
+| Observability | `test_audit_logging.py`, `test_audit_logs_api.py`, `test_audit_logs_fallback_storage.py`, `test_audit_middleware.py`, `test_metrics.py` |
+| CRUD / integration | `test_api_crud.py`, `test_api_integration.py`, `test_connectors.py` |
+| Database | `test_progress_sql.py`, `test_add_postgres_users.py` |

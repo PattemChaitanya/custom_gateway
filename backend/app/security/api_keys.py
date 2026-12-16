@@ -116,6 +116,9 @@ class APIKeyManager:
         `expires_at` (ISO string) and other fields. This method implements that
         compatibility layer while still persisting a hashed key in the DB.
         """
+        from app.api.tenancy import ensure_environment_usable
+        await ensure_environment_usable(self.session, self.account_id, environment_id)
+
         # Generate key and hashed value
         plain_key = generate_api_key()
         hashed_key = hash_api_key(plain_key)

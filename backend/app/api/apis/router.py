@@ -1,7 +1,7 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 # from sqlalchemy import select
-from typing import List
+from typing import List, Optional
 
 from ...db.connector import get_db
 from . import schemas
@@ -50,11 +50,20 @@ async def create_api(
 
 @router.get("/", response_model=List[schemas.APIMeta])
 async def list_apis(
+    q: Optional[str] = Query(
+        None,
+        max_length=200,
+        description=(
+            "Search words, all must match. Each matches the API name "
+            "(contains), version (prefix; 'v1' = '1…'), status "
+            "(draft/active/deprecated) or a route method (GET, POST, …)."
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_permission("api:list")),
 ):
     account_id = getattr(current_user, "account_id", None)
-    return await crud.list_apis(db, account_id=account_id)
+    return await crud.list_apis(db, account_id=account_id, q=q)
 
 
 @router.get("/{api_id}", response_model=schemas.APIMeta)

@@ -57,12 +57,12 @@ DEFAULT_ENVIRONMENTS = [
 ]
 
 
-async def _seed_default_environments(db_manager):
+async def _seed_default_environments():
     """Seed default environments if the table is empty."""
     from app.db.models import Environment
     from sqlalchemy import select
 
-    async for db in db_manager.get_db():
+    async for db in get_db():
         try:
             result = await db.execute(select(Environment))
             if result.scalars().first() is not None:
@@ -133,9 +133,19 @@ async def lifespan(app: FastAPI):
 
         # Seed default environments
         try:
-            await _seed_default_environments(db_manager)
+            await _seed_default_environments()
         except Exception as seed_err:
             logger.warning(f"Failed to seed default environments: {seed_err}")
+
+        # Seed default RBAC roles (admin/developer/editor/viewer). Without
+        # them every non-superuser has no permissions at all and gets 403s.
+        try:
+            from app.authorizers.init import ensure_rbac_initialized
+            async for db in get_db():
+                await ensure_rbac_initialized(db)
+                break
+        except Exception as rbac_err:
+            logger.warning(f"Failed to initialize RBAC roles: {rbac_err}")
 
         # Restore persisted control-plane state when available.
         try:
@@ -163,7 +173,7 @@ async def lifespan(app: FastAPI):
             from app.api.audit_logs import run_audit_log_retention_loop
             audit_retention_task = asyncio.create_task(
                 run_audit_log_retention_loop(
-                    db_manager.get_db, audit_retention_stop_event
+                    get_db, audit_retention_stop_event
                 )
             )
             logger.info("Audit log retention loop started")
@@ -172,7 +182,7 @@ async def lifespan(app: FastAPI):
 
         # Start instance expiry scheduler.
         try:
-            start_expiry_scheduler(db_manager.get_db)
+            start_expiry_scheduler(get_db)
         except Exception as sched_err:
             logger.warning(f"Failed to start instance expiry scheduler: {sched_err}")
 

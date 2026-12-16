@@ -31,7 +31,9 @@ export function makeValidateMiddleware(route: GatewayRoute) {
     // — Path params —
     if (schema.path_params) {
       for (const [name, rule] of Object.entries(schema.path_params)) {
-        const raw = req.params[name];
+        // Express 5 gives wildcard params as string[] (one per segment).
+        const value = req.params[name];
+        const raw = Array.isArray(value) ? value.join("/") : value;
         if (raw === undefined) {
           if (rule.required !== false) errors.push({ field: `path.${name}`, message: "required" });
           continue;

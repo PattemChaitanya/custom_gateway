@@ -30,7 +30,13 @@ export function rebuildRoutes(redis: Redis): void {
   for (const route of routes) {
     const method = route.method === "ANY" ? "all" : route.method.toLowerCase();
 
-    (router as unknown as Record<string, (...args: unknown[]) => void>)[method](
+    const register = (router as unknown as Record<string, ((...args: unknown[]) => void) | undefined>)[method];
+    if (typeof register !== "function") {
+      console.warn(`[registry] skipping ${route.path}: unsupported method ${route.method}`);
+      continue;
+    }
+    register.call(
+      router,
       route.path,
       sanitize,
       makeAuthMiddleware(route),

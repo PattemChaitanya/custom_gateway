@@ -11,7 +11,6 @@ import {
   TableHead,
   TableRow,
   Chip,
-  Alert,
   Stack,
   TextField,
   MenuItem,
@@ -35,6 +34,7 @@ import type {
 import { useQueryCache } from "../hooks/useQueryCache";
 import { TableSkeleton, StatCardsSkeleton } from "../components/Skeletons";
 
+import Notice from "../components/Notice";
 export const AuditLogs: React.FC = () => {
   const [page, setPage] = useState(0);
   const [rowsPerPage, setRowsPerPage] = useState(25);
@@ -157,11 +157,9 @@ export const AuditLogs: React.FC = () => {
         </Typography>
       </Box>
 
-      {error && (
-        <Alert severity="error" sx={{ mb: 3 }}>
+      <Notice show={error} severity="error" sx={{ mb: 3 }}>
           {error}
-        </Alert>
-      )}
+        </Notice>
 
       {/* Statistics Cards */}
       {statsLoading ? (

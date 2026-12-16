@@ -10,6 +10,8 @@ from app.authorizers.rbac import require_permission
 from app.db.models import User, APIKey, Environment
 from app.security.api_keys import get_api_key_dependency
 
+from app.api.tenancy import tenant_filter
+
 router = APIRouter(prefix="/api/keys", tags=["api-keys"])
 
 
@@ -41,13 +43,15 @@ async def create_key(
     current_user: User = Depends(require_permission("key:create")),
 ):
     """Create a new API key. The actual key is only shown once!"""
-    manager = APIKeyManager(db)
+    manager = APIKeyManager(db, account_id=tenant_filter(current_user))
     result = await manager.create_api_key(
         label=payload.label,
         scopes=payload.scopes,
         environment_id=payload.environment_id,
         expires_in_days=payload.expires_in_days,
     )
+    # create_api_key only flushes; without this the key was never saved.
+    await db.commit()
     return result
 
 
@@ -58,7 +62,7 @@ async def list_keys(
     current_user: User = Depends(require_permission("key:list")),
 ):
     """List all API keys (without showing actual key values)."""
-    manager = APIKeyManager(db)
+    manager = APIKeyManager(db, account_id=tenant_filter(current_user))
     keys = await manager.list_keys(environment_id=environment_id)
     return keys
 
@@ -70,7 +74,7 @@ async def revoke_key(
     current_user: User = Depends(require_permission("key:update")),
 ):
     """Revoke an API key."""
-    manager = APIKeyManager(db)
+    manager = APIKeyManager(db, account_id=tenant_filter(current_user))
     success = await manager.revoke_key(key_id)
     if not success:
         raise HTTPException(status_code=404, detail="API key not found")
@@ -84,7 +88,7 @@ async def delete_key(
     current_user: User = Depends(require_permission("key:delete")),
 ):
     """Delete an API key permanently."""
-    manager = APIKeyManager(db)
+    manager = APIKeyManager(db, account_id=tenant_filter(current_user))
     success = await manager.delete_key(key_id)
     if not success:
         raise HTTPException(status_code=404, detail="API key not found")
@@ -97,7 +101,7 @@ async def get_key_stats(
     current_user: User = Depends(require_permission("key:read")),
 ):
     """Get usage statistics for an API key."""
-    manager = APIKeyManager(db)
+    manager = APIKeyManager(db, account_id=tenant_filter(current_user))
     stats = await manager.get_key_stats(key_id)
     if not stats:
         raise HTTPException(status_code=404, detail="API key not found")
@@ -120,9 +124,14 @@ async def list_environments(
     db: AsyncSession = Depends(get_db),
     current_user=Depends(require_permission("key:list")),
 ):
-    """List all available environments for API key assignment."""
+    """List environments: the shared defaults plus the caller's account's own."""
     from sqlalchemy import select
-    result = await db.execute(select(Environment).order_by(Environment.name))
+    from app.api.tenancy import tenant_filter
+    stmt = select(Environment).order_by(Environment.name)
+    acct = tenant_filter(current_user)
+    if acct is not None:
+        stmt = stmt.where((Environment.account_id == acct) | (Environment.account_id.is_(None)))
+    result = await db.execute(stmt)
     envs = result.scalars().all()
     return [
         {
@@ -154,15 +163,19 @@ async def create_environment(
         r'[^a-z0-9]+', '-', name.lower()).strip('-')
     description = payload.get("description", "")
 
-    # Check uniqueness
+    from app.api.tenancy import tenant_filter
+    acct = tenant_filter(current_user)
+
+    # Unique among the shared environments and this account's own
     existing = await db.execute(select(Environment).where(
-        (Environment.name == name) | (Environment.slug == slug)
+        ((Environment.name == name) | (Environment.slug == slug))
+        & ((Environment.account_id == acct) | (Environment.account_id.is_(None)))
     ))
     if existing.scalars().first():
         raise HTTPException(
             status_code=409, detail="Environment with this name or slug already exists")
 
-    env = Environment(name=name, slug=slug, description=description)
+    env = Environment(name=name, slug=slug, description=description, account_id=acct)
     db.add(env)
     await db.flush()
     await db.commit()
@@ -182,5 +195,10 @@ async def delete_environment(
     env = result.scalars().first()
     if not env:
         raise HTTPException(status_code=404, detail="Environment not found")
+    from app.api.tenancy import ensure_same_account, is_superuser
+    if env.account_id is None and not is_superuser(current_user):
+        raise HTTPException(status_code=403, detail="Shared environments can only be deleted by a platform superuser")
+    if env.account_id is not None:
+        ensure_same_account(current_user, env.account_id, "Environment")
     await db.delete(env)
     await db.commit()

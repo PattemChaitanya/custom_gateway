@@ -20,8 +20,15 @@ class ConnectorManager:
     # every time a new ConnectorManager is instantiated per-request.
     _active_connectors: Dict[int, Any] = {}
 
-    def __init__(self, session: AsyncSession):
+    def __init__(self, session: AsyncSession, account_id: Optional[int] = None):
         self.session = session
+        # When set, every lookup is limited to this account's connectors.
+        self.account_id = account_id
+
+    def _scope(self, query):
+        if self.account_id is not None:
+            query = query.where(Connector.account_id == self.account_id)
+        return query
 
     @property
     def active_connectors(self) -> Dict[int, Any]:
@@ -41,6 +48,7 @@ class ConnectorManager:
             type=connector_type,
             config=config,
             api_id=api_id,
+            account_id=self.account_id,
         )
 
         self.session.add(connector)
@@ -55,13 +63,13 @@ class ConnectorManager:
     async def get_connector(self, connector_id: int) -> Optional[Connector]:
         """Get a connector by ID."""
         result = await self.session.execute(
-            select(Connector).where(Connector.id == connector_id)
+            self._scope(select(Connector).where(Connector.id == connector_id))
         )
         return result.scalar_one_or_none()
 
     async def list_connectors(self, api_id: Optional[int] = None) -> list:
         """List all connectors."""
-        query = select(Connector)
+        query = self._scope(select(Connector))
         if api_id:
             query = query.where(Connector.api_id == api_id)
 

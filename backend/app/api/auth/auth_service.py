@@ -220,8 +220,15 @@ def _hash_jti(jti: str) -> str:
     return hmac.new(REFRESH_TOKEN_SALT.encode("utf-8"), jti.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
-async def register_user(email: str, password: str, session: AsyncSession):
-    from app.db.models import Role, UserRole
+async def register_user(
+    email: str,
+    password: str,
+    session: AsyncSession,
+    create_account: bool = False,
+    account_name: Optional[str] = None,
+):
+    from app.db.models import Role, UserRole, Account
+    from app.api.tenancy import ROOT_ROLE, set_single_role, unique_account_slug
 
     existing = await _fetch_user_by_email(session, email)
     if existing:
@@ -275,11 +282,36 @@ async def register_user(email: str, password: str, session: AsyncSession):
             # continue anyway (user still has legacy roles field)
             pass
 
+        # Root sign-up: create the user's own account and make them its owner.
+        account_slug = None
+        if create_account:
+            account_slug = await unique_account_slug(session, email.split("@")[0])
+            account = Account(
+                slug=account_slug,
+                name=(account_name or "").strip()[:255] or f"{email.split('@')[0]}'s account",
+                plan="free",
+                status="active",
+            )
+            session.add(account)
+            await session.flush()
+            user.account_id = account.id
+            if user.id is None:
+                await session.flush()
+            # The creator is the account's root for good (see tenancy.ensure_not_root)
+            account.owner_user_id = user.id
+            if not user.is_superuser:
+                default_role = ROOT_ROLE
+                await set_single_role(session, user, ROOT_ROLE)
+            session.add(user)
+            await session.commit()
+
         return {
             "message": "User registered",
             "email": email,
             "role": default_role,
-            "is_first_user": is_first_user
+            "is_first_user": is_first_user,
+            "account_slug": account_slug,
+            "pending_invite": user.account_id is None and not user.is_superuser,
         }
 
     except Exception as e:
@@ -563,7 +595,8 @@ async def get_current_user(token: str, session: AsyncSession) -> Optional[dict]:
             "email": user.email,
             "roles": roles,
             "is_superuser": bool(getattr(user, 'is_superuser', False)),
-            "is_active": bool(getattr(user, 'is_active', True)),
+            # NULL (older rows, SQLite test store) means active; only an explicit False blocks
+            "is_active": getattr(user, 'is_active', True) is not False,
             "account_id": getattr(user, 'account_id', None),
         }
     except Exception:

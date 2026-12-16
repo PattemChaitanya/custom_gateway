@@ -43,6 +43,7 @@ import type {
 import { useQueryCache } from "../hooks/useQueryCache";
 import { TableSkeleton } from "../components/Skeletons";
 
+import Notice from "../components/Notice";
 export const APIKeys: React.FC = () => {
   const {
     data: keys = [],
@@ -170,21 +171,17 @@ export const APIKeys: React.FC = () => {
         </Typography>
       </Box>
 
-      {displayError && (
-        <Alert severity="error" sx={{ mb: 3 }} onClose={() => setError(null)}>
+      <Notice show={displayError} severity="error" sx={{ mb: 3 }} onClose={() => setError(null)}>
           {displayError}
-        </Alert>
-      )}
+        </Notice>
 
-      {success && (
-        <Alert
+      <Notice show={success}
           severity="success"
           sx={{ mb: 3 }}
           onClose={() => setSuccess(null)}
         >
           {success}
-        </Alert>
-      )}
+        </Notice>
 
       <Card>
         {loading ? (

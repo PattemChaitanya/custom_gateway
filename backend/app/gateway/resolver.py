@@ -120,16 +120,40 @@ def select_pool_backend(api: API) -> Optional[str]:
         return None
 
     pool: BackendPool = api.backend_pools[0]
-    backends_raw = pool.backends or []
-    if not backends_raw:
+    if not pool.backends:
         return None
+    backend = _pool_balancer(pool).select_backend()
+    return backend.url if backend else None
 
+
+def release_pool_backend(api: API, url: Optional[str]) -> None:
+    """Tell a least-connections pool that a request to *url* has finished."""
+    if not url or not api.backend_pools:
+        return
+    lb = _pool_balancer(api.backend_pools[0])
+    release = getattr(lb, "release_connection", None)
+    if release:
+        release(url)
+
+
+# One balancer per pool, kept between requests so round robin actually
+# rotates and least-connections can count open requests. Rebuilt when the
+# pool's algorithm or backends change. Per process: each worker balances
+# its own share of the traffic.
+_BALANCERS: dict = {}
+
+
+def _pool_balancer(pool: BackendPool):
+    import json
     from app.load_balancer.algorithms import create_load_balancer
-    lb = create_load_balancer(pool.algorithm or "round_robin", backends_raw)
-    backend = lb.select_backend()
-    if backend:
-        return backend.url
-    return None
+
+    signature = json.dumps([pool.algorithm, pool.backends], sort_keys=True, default=str)
+    cached = _BALANCERS.get(pool.id)
+    if cached and cached[0] == signature:
+        return cached[1]
+    lb = create_load_balancer(pool.algorithm or "round_robin", pool.backends or [])
+    _BALANCERS[pool.id] = (signature, lb)
+    return lb
 
 
 def select_service_backend(api: API) -> Optional[str]:

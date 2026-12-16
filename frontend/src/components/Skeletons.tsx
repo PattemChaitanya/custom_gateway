@@ -9,9 +9,7 @@ import {
   TableRow,
   Grid,
   Paper,
-  Box,
   Container,
-  Stack,
 } from "@mui/material";
 
 export const TableSkeleton: React.FC<{ columns?: number; rows?: number }> = ({

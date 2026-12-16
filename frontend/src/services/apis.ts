@@ -12,10 +12,27 @@ export interface APIItem {
   updatedAt?: string;
   // stored configuration body (JSON/YAML/terraform) - backend may accept string or object
   config?: any;
+  // Lifecycle status (read-only; changed by deploying or updateAPIStatus)
+  status?: APIStatus;
 }
 
-export async function listAPIs(): Promise<APIItem[]> {
-  const resp = await api.get("/apis/");
+export type APIStatus = "draft" | "active" | "deprecated";
+
+/** Manually set lifecycle status — used to deprecate or restore an API. */
+export async function updateAPIStatus(id: number, status: APIStatus) {
+  const resp = await api.patch(`/apis/${id}/status`, { status });
+  return resp.data as { api_id: number; status: APIStatus };
+}
+
+/**
+ * List APIs. `q` is searched on the server: each word must match the name,
+ * version, status or a route method (e.g. "users active GET").
+ */
+export async function listAPIs(q?: string, signal?: AbortSignal): Promise<APIItem[]> {
+  const resp = await api.get("/apis/", {
+    params: q?.trim() ? { q: q.trim() } : undefined,
+    signal,
+  });
   return resp.data as APIItem[];
 }
 

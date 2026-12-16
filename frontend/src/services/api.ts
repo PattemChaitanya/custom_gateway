@@ -110,3 +110,14 @@ api.interceptors.response.use(
 );
 
 export default api;
+
+/**
+ * Client for calling APIs *through* the gateway (/gw/...), e.g. the Test
+ * panel. It deliberately has no auth interceptor and no cookies: the gateway
+ * forwards request headers to the upstream backend, so the dashboard's own
+ * access token and refresh cookie must never be attached here.
+ */
+export const gatewayClient = axios.create({
+  baseURL: API_URL,
+  withCredentials: false,
+});

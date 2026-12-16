@@ -94,6 +94,7 @@ describe("auth service", () => {
       email: "a@b.com",
       password: "pass",
       first_name: "Alice",
+      create_account: false,
     });
     expect(result.message).toBe("User registered");
   });
@@ -127,8 +128,14 @@ describe("apis service", () => {
   test("listAPIs returns array from GET /apis/", async () => {
     mockApi.get.mockResolvedValueOnce({ data: mockAPIs });
     const result = await listAPIs();
-    expect(mockApi.get).toHaveBeenCalledWith("/apis/");
+    expect(mockApi.get).toHaveBeenCalledWith("/apis/", { params: undefined, signal: undefined });
     expect(result).toEqual(mockAPIs);
+  });
+
+  test("listAPIs sends the search words as q", async () => {
+    mockApi.get.mockResolvedValueOnce({ data: [] });
+    await listAPIs("  users get ");
+    expect(mockApi.get).toHaveBeenCalledWith("/apis/", { params: { q: "users get" }, signal: undefined });
   });
 
   test("createAPI posts payload and returns created item", async () => {

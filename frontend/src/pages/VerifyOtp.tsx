@@ -6,10 +6,10 @@ import {
   Typography,
   TextField,
   Button,
-  Alert,
   Paper,
 } from "@mui/material";
 
+import Notice from "../components/Notice";
 export default function VerifyOtp() {
   const [code, setCode] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -133,8 +133,8 @@ export default function VerifyOtp() {
           >
             {loading ? "Verifying…" : "VERIFY"}
           </Button>
-          {error && <Alert severity="error">{error}</Alert>}
-          {message && <Alert severity="success">{message}</Alert>}
+          <Notice show={error} severity="error">{error}</Notice>
+          <Notice show={message} severity="success">{message}</Notice>
         </Paper>
       </Box>
     </Box>

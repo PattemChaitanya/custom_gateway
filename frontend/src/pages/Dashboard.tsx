@@ -398,7 +398,7 @@ export default function Dashboard() {
       )}
 
       {/* Live metrics — req/min, error rate, avg latency — auto-polls 10s */}
-      <LiveMetricsStrip accountId={profile?.account_id} />
+      <LiveMetricsStrip accountId={profile?.account_id ?? undefined} />
 
       {/* Account quota card */}
       {usage && (

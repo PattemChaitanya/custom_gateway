@@ -1,10 +1,16 @@
 import api from "./api";
 
+/** "platform" = shared by every account (superusers manage);
+ *  "custom" = belongs to the account that created it. */
+export type Scope = "platform" | "custom";
+
 export interface Role {
   id: number;
   name: string;
   description?: string;
   permissions: string[];
+  account_id?: number | null;
+  scope?: Scope;
   created_at: string;
   updated_at?: string;
 }
@@ -27,6 +33,8 @@ export interface Permission {
   resource: string;
   action: string;
   description?: string;
+  account_id?: number | null;
+  scope?: Scope;
   created_at: string;
 }
 
@@ -95,6 +103,12 @@ const authorizersService = {
 
   async removeRoleFromUser(userId: number, roleId: number): Promise<void> {
     await api.delete(`/api/authorizers/users/${userId}/roles/${roleId}`);
+  },
+
+  /** Replace a user's roles with exactly these. */
+  async setUserRoles(userId: number, roleIds: number[]): Promise<Role[]> {
+    const response = await api.put(`/api/authorizers/users/${userId}/roles`, { role_ids: roleIds });
+    return response.data;
   },
 
   async getUserRoles(userId: number): Promise<Role[]> {

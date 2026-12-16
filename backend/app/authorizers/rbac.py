@@ -34,14 +34,17 @@ class RBACManager:
         id: Optional[int] = None,
         created_at: Optional[str] = None,
         updated_at: Optional[str] = None,
+        account_id: Optional[int] = None,
     ) -> Role:
-        """Create a new role."""
+        """Create a role. account_id None = platform role, else a custom
+        role belonging to that account."""
         from datetime import datetime
 
         role_data = {
             "name": name,
             "description": description,
             "permissions": [],
+            "account_id": account_id,
         }
 
         # Add optional fields if provided
@@ -55,7 +58,6 @@ class RBACManager:
                 updated_at.replace('Z', '+00:00'))
 
         role = Role(**role_data)
-        print(f"Creating role: {name} with permissions: {permissions}, {role}")
 
         # Normalize incoming permissions to list of names/ids
         perm_list = []
@@ -81,7 +83,6 @@ class RBACManager:
         await session.flush()  # Flush to assign ID
         await session.commit()
         await session.refresh(role)
-        print(f"Created role: {role} with ID: {role.id}")
 
         logger.info(f"Created role: {name}")
         return role
@@ -94,10 +95,21 @@ class RBACManager:
         )
         return result.scalars().first()
 
-    async def list_roles(self) -> List[Role]:
+    async def get_role_by_name(self, name: str) -> Optional[Role]:
+        """Get a platform (non-custom) role by name."""
+        session = await self._sess()
+        result = await session.execute(
+            select(Role).where(Role.name == name, Role.account_id.is_(None))
+        )
+        return result.scalars().first()
+
+    async def list_roles(self, where=None) -> List[Role]:
         """List all roles."""
         session = await self._sess()
-        result = await session.execute(select(Role))
+        q = select(Role).order_by(Role.account_id.is_not(None), Role.name)
+        if where is not None:
+            q = q.where(where)
+        result = await session.execute(q)
         return result.scalars().all()
 
     async def update_role(
@@ -142,6 +154,7 @@ class RBACManager:
         resource: Optional[str] = None,
         action: Optional[str] = None,
         description: Optional[str] = None,
+        account_id: Optional[int] = None,
     ) -> Permission:
         """Create a new permission.
 
@@ -165,6 +178,7 @@ class RBACManager:
             resource=resource,
             action=action,
             description=description,
+            account_id=account_id,
         )
 
         session = await self._sess()
@@ -175,10 +189,13 @@ class RBACManager:
         logger.info(f"Created permission: {name}")
         return permission
 
-    async def list_permissions(self) -> List[Permission]:
+    async def list_permissions(self, where=None) -> List[Permission]:
         """List all permissions."""
         session = await self._sess()
-        result = await session.execute(select(Permission))
+        q = select(Permission).order_by(Permission.account_id.is_not(None), Permission.name)
+        if where is not None:
+            q = q.where(where)
+        result = await session.execute(q)
         return result.scalars().all()
 
     async def get_permission(self, permission_id: int) -> Optional[Permission]:

@@ -170,6 +170,9 @@ async def _check_api_key(
 
     # Fetch candidate keys
     key_query = sa_select(APIKey).where(APIKey.revoked == False)  # noqa: E712
+    # Account isolation: only the API's own account's keys open it.
+    if api.account_id is not None:
+        key_query = key_query.where(APIKey.account_id == api.account_id)
     if scope_to_env and allowed_env_id is not None:
         key_query = key_query.where(APIKey.environment_id == allowed_env_id)
 
@@ -353,6 +356,28 @@ async def _check_oauth2(request: Request, db: AsyncSession, config: dict) -> Non
 # Per-API-key rate-limit enforcement (spec: ratelimit:{account_id}:{key_hash})
 # ---------------------------------------------------------------------------
 
+def _retry_after(info: dict, window: int) -> str:
+    """Seconds until the limit resets. The limiters report ``reset`` as a
+    Unix time, but Retry-After wants a number of seconds."""
+    import time
+    reset = info.get("reset")
+    if not isinstance(reset, (int, float)):
+        return str(window)
+    secs = int(reset - time.time()) if reset > 10**9 else int(reset)
+    return str(max(1, min(secs, window)))
+
+
+def api_key_header(api: API) -> str:
+    """Header the API reads its key from: the apiKey auth policy's
+    ``header_name``, else ``X-API-Key``."""
+    if api.auth_policies:
+        policy = api.auth_policies[0]
+        kind = (policy.type or "").lower().replace("-", "").replace("_", "")
+        if kind == "apikey":
+            return (policy.config or {}).get("header_name") or "X-API-Key"
+    return "X-API-Key"
+
+
 async def enforce_api_key_rate_limit(api: API, request: Request, db: AsyncSession) -> None:
     """Enforce per-API-key sliding-window rate limit using the key's rpm config.
 
@@ -363,7 +388,7 @@ async def enforce_api_key_rate_limit(api: API, request: Request, db: AsyncSessio
     Only runs when an X-API-Key header is present. Skipped silently on
     JWT/OAuth2 requests or when Redis is unavailable (fail-open).
     """
-    raw_key = request.headers.get("X-API-Key") or request.headers.get("x-api-key")
+    raw_key = request.headers.get(api_key_header(api))
     if not raw_key:
         return  # Not an API-key request — nothing to do
 
@@ -394,7 +419,7 @@ async def enforce_api_key_rate_limit(api: API, request: Request, db: AsyncSessio
 
     allowed, info = await _sliding_limiter.is_allowed(rate_key, rpm, 60)
     if not allowed:
-        retry_after = str(info.get("reset", 60))
+        retry_after = _retry_after(info, 60)
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail={
@@ -413,38 +438,40 @@ async def enforce_api_key_rate_limit(api: API, request: Request, db: AsyncSessio
 # ---------------------------------------------------------------------------
 
 async def enforce_rate_limit(api: API, request: Request) -> None:
-    """Enforce the API's per-API rate limit configuration.
+    """Enforce every rate limit attached to the API (oldest first).
 
-    Uses ``api.rate_limits[0]`` (if present).  The Redis key is namespaced
-    per API so it does not interfere with the global gateway rate limiter.
+    Each rule is its own counter, so e.g. "100/min per IP" and "5000/min
+    global" can both apply; the first one exceeded answers 429.
 
     key_type strategies:
     - ``per-ip``  → keyed by client IP
-    - ``per-key`` → keyed by the first 16 chars of X-API-Key (hashed)
+    - ``per-key`` → keyed by a hash of the API key, read from the header the
+                    API's apiKey policy uses (``X-API-Key`` by default)
     - ``global``  → single counter shared across all callers of this API
-
-    Raises HTTP 429 if the rate limit is exceeded.
     """
-    if not api.rate_limits:
-        return  # No rate limit configured for this API
+    for rl in api.rate_limits or []:
+        await _enforce_one_rate_limit(api, request, rl)
 
-    rl = api.rate_limits[0]
+
+async def _enforce_one_rate_limit(api: API, request: Request, rl) -> None:
     limit: int = rl.limit
     window: int = rl.window_seconds
     key_type: str = (rl.key_type or "global").lower()
     algorithm: str = getattr(rl, "algorithm", "fixed_window") or "fixed_window"
+    base = f"gw:api:{api.id}:rl:{rl.id}"
 
     if key_type == "per-ip":
         client_ip = request.client.host if request.client else "unknown"
-        rate_key = f"gw:api:{api.id}:ip:{client_ip}"
+        rate_key = f"{base}:ip:{client_ip}"
     elif key_type == "per-key":
-        raw_key = request.headers.get("X-API-Key", "")
-        # Use first 16 chars as a stable, non-secret discriminator
-        rate_key = f"gw:api:{api.id}:key:{raw_key[:16]}"
+        raw_key = request.headers.get(api_key_header(api), "")
+        # Whole key hashed: keys often share a prefix, so a prefix would
+        # make different keys share one counter.
+        digest = hashlib.sha256(raw_key.encode()).hexdigest()[:32] if raw_key else "anonymous"
+        rate_key = f"{base}:key:{digest}"
     else:
-        rate_key = f"gw:api:{api.id}:global"
+        rate_key = f"{base}:global"
 
-    # Pick algorithm implementation
     if algorithm == "sliding_window":
         limiter = _sliding_limiter
     elif algorithm == "token_bucket":
@@ -454,12 +481,13 @@ async def enforce_rate_limit(api: API, request: Request) -> None:
 
     allowed, info = await limiter.is_allowed(rate_key, limit, window)
     if not allowed:
-        retry_after = str(info.get("reset", window))
+        retry_after = _retry_after(info, window)
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail={
                 "error": "rate_limit_exceeded",
                 "api_id": api.id,
+                "rule": rl.name,
                 "limit": info.get("limit", limit),
                 "remaining": info.get("remaining", 0),
                 "retry_after_seconds": retry_after,

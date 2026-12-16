@@ -21,7 +21,6 @@ import {
   TableRow,
   TextField,
   Typography,
-  Alert,
 } from "@mui/material";
 import {
   Add as AddIcon,
@@ -40,6 +39,7 @@ import type {
 import { useQueryCache } from "../hooks/useQueryCache";
 import { TableSkeleton } from "../components/Skeletons";
 
+import Notice from "../components/Notice";
 const CONNECTOR_TYPES = [
   { value: "postgresql", label: "PostgreSQL" },
   { value: "mongodb", label: "MongoDB" },
@@ -130,7 +130,6 @@ const Connectors: React.FC = () => {
 
       handleCloseDialog();
       refetchConnectors();
-      setTimeout(() => setSuccess(null), 3000);
     } catch (err: any) {
       setError(err.response?.data?.detail || "Failed to save connector");
     }
@@ -145,7 +144,6 @@ const Connectors: React.FC = () => {
       setDeleteDialogOpen(false);
       setConnectorToDelete(null);
       refetchConnectors();
-      setTimeout(() => setSuccess(null), 3000);
     } catch (err: any) {
       setError(err.response?.data?.detail || "Failed to delete connector");
     }
@@ -194,21 +192,17 @@ const Connectors: React.FC = () => {
         </Button>
       </Box>
 
-      {displayError && (
-        <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError(null)}>
+      <Notice show={displayError} severity="error" sx={{ mb: 2 }} onClose={() => setError(null)}>
           {displayError}
-        </Alert>
-      )}
+        </Notice>
 
-      {success && (
-        <Alert
+      <Notice show={success}
           severity="success"
           sx={{ mb: 2 }}
           onClose={() => setSuccess(null)}
         >
           {success}
-        </Alert>
-      )}
+        </Notice>
 
       {loading ? (
         <Card>

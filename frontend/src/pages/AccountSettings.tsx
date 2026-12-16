@@ -15,6 +15,7 @@ import {
 import PageWrapper from "../components/PageWrapper";
 import useAuthStore from "../hooks/useAuth";
 import usePermissions from "../hooks/usePermissions";
+import AccountMembers from "../components/AccountMembers";
 import {
   getAccount,
   getAccountUsage,
@@ -23,6 +24,7 @@ import {
   type AccountUsage,
 } from "../services/accounts";
 
+import Notice from "../components/Notice";
 const PLAN_COLORS: Record<string, "default" | "primary" | "secondary"> = {
   free: "default",
   pro: "primary",
@@ -31,7 +33,7 @@ const PLAN_COLORS: Record<string, "default" | "primary" | "secondary"> = {
 
 export default function AccountSettings() {
   const profile = useAuthStore((s) => s.profile);
-  const { isSuperuser } = usePermissions();
+  const { isSuperuser, hasPermission } = usePermissions();
 
   const accountId = profile?.account_id;
 
@@ -87,8 +89,9 @@ export default function AccountSettings() {
 
       {!accountId && !isSuperuser ? (
         <Alert severity="info">
-          Your user account is not associated with a tenant account. Contact a
-          superuser to be assigned to an account.
+          You are not a member of any account yet. Ask the root user of the
+          account you want to join to add you by your email
+          {profile?.email ? ` (${profile.email})` : ""}, then sign in again.
         </Alert>
       ) : loading ? (
         <Box sx={{ display: "flex", flexDirection: "column", gap: 2 }}>
@@ -173,7 +176,7 @@ export default function AccountSettings() {
             <Typography variant="subtitle1" fontWeight={600} sx={{ mb: 2 }}>
               Edit Account
             </Typography>
-            {saved && <Alert severity="success" sx={{ mb: 2 }}>Saved.</Alert>}
+            <Notice show={saved} severity="success" sx={{ mb: 2 }}>Saved.</Notice>
             <Box sx={{ display: "flex", gap: 2, alignItems: "flex-start" }}>
               <TextField
                 label="Account name"
@@ -192,6 +195,14 @@ export default function AccountSettings() {
             </Box>
           </Box>
         </Box>
+      ) : null}
+
+      {accountId && hasPermission("user:list") ? (
+        <AccountMembers
+          accountId={accountId}
+          canManage={hasPermission("role:assign")}
+          selfId={profile?.id}
+        />
       ) : null}
     </PageWrapper>
   );

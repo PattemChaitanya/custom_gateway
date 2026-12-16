@@ -80,3 +80,51 @@ export async function getAccountInstance(accountId: number): Promise<GatewayInst
   const res = await apiClient.get<GatewayInstance>(`/api/instances/${accountId}`);
   return res.data;
 }
+
+// ── Members: an account's root user adds and removes people ──────────────
+
+export interface AccountMember {
+  id: number;
+  email: string;
+  role: string | null;
+  roles?: string[];
+  is_active: boolean;
+  /** Created the account: can't be removed or have the owner role changed */
+  is_root?: boolean;
+}
+
+/** Roles an account root can give. "admin" is platform-wide, superuser only. */
+export const MEMBER_ROLES = ["owner", "developer", "editor", "viewer"] as const;
+
+export async function listMembers(accountId: number): Promise<AccountMember[]> {
+  const res = await apiClient.get<AccountMember[]>(`/api/accounts/${accountId}/members`);
+  return res.data;
+}
+
+export async function addMember(
+  accountId: number,
+  email: string,
+  role: string,
+): Promise<AccountMember> {
+  const res = await apiClient.post<AccountMember>(`/api/accounts/${accountId}/members`, {
+    email,
+    role,
+  });
+  return res.data;
+}
+
+export async function updateMemberRole(
+  accountId: number,
+  userId: number,
+  role: string,
+): Promise<AccountMember> {
+  const res = await apiClient.patch<AccountMember>(
+    `/api/accounts/${accountId}/members/${userId}`,
+    { role },
+  );
+  return res.data;
+}
+
+export async function removeMember(accountId: number, userId: number): Promise<void> {
+  await apiClient.delete(`/api/accounts/${accountId}/members/${userId}`);
+}

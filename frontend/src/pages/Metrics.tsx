@@ -11,7 +11,6 @@ import {
   TableHead,
   TableRow,
   Chip,
-  Alert,
   Stack,
   MenuItem,
   Grid,
@@ -36,13 +35,13 @@ import {
   CartesianGrid,
   Tooltip,
   ResponsiveContainer,
-  Legend,
 } from "recharts";
 import { useQueryCache } from "../hooks/useQueryCache";
 import { getRequestLogsSummary } from "../services/metrics";
 import type { RequestLogsSummary } from "../services/metrics";
 import { StatCardsSkeleton, TableSkeleton } from "../components/Skeletons";
 
+import Notice from "../components/Notice";
 const HOUR_OPTIONS = [
   { label: "Last 6 hours", value: 6 },
   { label: "Last 24 hours", value: 24 },
@@ -131,11 +130,9 @@ export const Metrics: React.FC = () => {
         Request traffic, status distribution and latency from gateway logs.
       </Typography>
 
-      {error && (
-        <Alert severity="error" sx={{ mb: 3 }}>
+      <Notice show={error} severity="error" sx={{ mb: 3 }}>
           {error}
-        </Alert>
-      )}
+        </Notice>
 
       {/* Stat cards */}
       {loading ? (

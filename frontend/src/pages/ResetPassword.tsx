@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { resetPassword } from "../services/auth";
-import { TextField, Button, Typography, Alert, Box } from "@mui/material";
+import { TextField, Button, Typography, Box } from "@mui/material";
 import PageWrapper from "../components/PageWrapper";
 
+import Notice from "../components/Notice";
 export default function ResetPassword() {
   const [email, setEmail] = useState("");
   const [message, setMessage] = useState<string | null>(null);
@@ -28,16 +29,12 @@ export default function ResetPassword() {
   return (
     <PageWrapper maxWidth="sm">
       <Typography variant="h5">Reset password</Typography>
-      {message && (
-        <Alert severity="success" sx={{ mt: 1 }}>
+      <Notice show={message} severity="success" sx={{ mt: 1 }}>
           {message}
-        </Alert>
-      )}
-      {error && (
-        <Alert severity="error" sx={{ mt: 1 }}>
+        </Notice>
+      <Notice show={error} severity="error" sx={{ mt: 1 }}>
           {error}
-        </Alert>
-      )}
+        </Notice>
       <Box
         component="form"
         onSubmit={submit}

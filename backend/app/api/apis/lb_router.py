@@ -157,11 +157,20 @@ async def create_pool(
 ) -> BackendPoolOut:
     """Create a backend pool and attach it to an API.
 
-    The gateway will use the **first** pool (lowest id) for load balancing.
+    An API has at most one pool (409 if it already has one); the gateway
+    load-balances across its backends.
     Once a pool is attached, the gateway uses it instead of the static
     ``config.target_url``.  Requests are routed to healthy backends only.
     """
     await get_api_or_404(db, api_id, account_id=getattr(current_user, "account_id", None))
+    existing = (await db.execute(
+        select(BackendPool.id).where(BackendPool.api_id == api_id).limit(1)
+    )).first()
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This API already has a backend pool. Traffic goes to one pool, so an API has at most one. Edit the existing pool (add or remove backends) instead.",
+        )
 
     pool = BackendPool(
         api_id=api_id,

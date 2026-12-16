@@ -147,12 +147,20 @@ async def create_auth_policy(
 ) -> AuthPolicyOut:
     """Create and attach an authentication policy to an API.
 
-    The gateway enforces the **first** policy (lowest id) on every inbound
-    proxy request.  Multiple policies may exist; only the primary is enforced.
+    An API has at most one auth policy (409 if it already has one): the
+    gateway enforces exactly one on every inbound proxy request.
 
     Supported types: ``none``, ``open``, ``apiKey``, ``jwt``/``bearer``, ``oauth2``.
     """
     await get_api_or_404(db, api_id, account_id=getattr(current_user, "account_id", None))
+    existing = (await db.execute(
+        select(AuthPolicy.id).where(AuthPolicy.api_id == api_id).limit(1)
+    )).first()
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This API already has an auth policy. Only one policy is enforced per request, so an API has at most one. Edit or delete the existing one instead.",
+        )
     policy = AuthPolicy(
         api_id=api_id,
         name=payload.name,

@@ -171,6 +171,47 @@ _HOP_BY_HOP_HEADERS = frozenset(
     }
 )
 
+# Request headers that belong to the gateway itself and must never reach the
+# upstream:
+# - cookie: cookies are scoped to the gateway's domain (e.g. the dashboard's
+#   refresh-token cookie); forwarding them leaks the caller's session.
+# - x-forwarded-host: hosted backends behind Cloudflare, Vercel, Heroku etc.
+#   route on this header, so sending the gateway's host ("localhost:8000")
+#   makes them answer 502 or hang until our read timeout (504).
+# - origin: CORS is between the browser and the gateway (CORSMiddleware in
+#   main.py), not the upstream. Forwarding it also defeats upstream CDN
+#   caches that vary on Origin (e.g. Cloudflare in front of
+#   jsonplaceholder), turning every new browser origin into a slow — or
+#   hanging — trip to the origin server.
+# - accept-encoding: compression is negotiated between the gateway and the
+#   upstream by httpx, which only advertises codecs it can decode. Passing
+#   the browser's value through (e.g. "br, zstd") lets the upstream reply in
+#   a codec httpx can't decode, and since we drop content-encoding below the
+#   client would receive raw compressed bytes.
+_GATEWAY_ONLY_REQUEST_HEADERS = frozenset(
+    {"cookie", "x-forwarded-host", "origin", "accept-encoding"}
+)
+
+# Upstream response headers the gateway replaces with its own:
+# - access-control-*: the gateway's CORS policy decides what the browser may
+#   read; upstream values (e.g. "*" or a reflected origin) would conflict.
+# - date / server: uvicorn sets its own, so forwarding them duplicates them.
+_UPSTREAM_ONLY_RESPONSE_HEADERS = frozenset({"date", "server"})
+
+# Query parameters the gateway consumes itself (see gateway/router.py); they
+# select the environment / version and mean nothing to the upstream.
+_GATEWAY_QUERY_PARAMS = frozenset({"env", "version"})
+
+
+def _upstream_query(query_string: str) -> str:
+    """Drop gateway-only parameters, keeping the caller's own ones in order."""
+    if not query_string:
+        return ""
+    from urllib.parse import parse_qsl, urlencode
+
+    pairs = parse_qsl(query_string, keep_blank_values=True)
+    return urlencode([(k, v) for k, v in pairs if k not in _GATEWAY_QUERY_PARAMS])
+
 # ---------------------------------------------------------------------------
 # Shared async HTTP client (singleton)
 # ---------------------------------------------------------------------------
@@ -254,14 +295,21 @@ async def proxy_request(
     client = _get_client()
 
     # Build the target URL
-    upstream_url = _build_upstream_url(target_url, path, request.url.query)
+    upstream_url = _build_upstream_url(
+        target_url, path, _upstream_query(request.url.query)
+    )
 
     # Build forwarded headers
-    fwd_headers = _filter_headers(dict(request.headers))
+    fwd_headers = {
+        k: v
+        for k, v in _filter_headers(dict(request.headers)).items()
+        if k.lower() not in _GATEWAY_ONLY_REQUEST_HEADERS
+    }
     fwd_headers["x-forwarded-for"] = (
         request.client.host if request.client else "unknown"
     )
-    fwd_headers["x-forwarded-host"] = request.headers.get("host", "")
+    # Tell the upstream the original scheme/host without hijacking its routing
+    fwd_headers["x-forwarded-proto"] = request.url.scheme
     fwd_headers["x-gateway-api-id"] = str(api_id)
     request_id = request.headers.get("x-request-id")
     if request_id:
@@ -307,7 +355,7 @@ async def proxy_request(
         _record_failure(target_url)
         raise HTTPException(
             status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail="Upstream request timed out",
+            detail=f"Upstream {target_url} did not respond in time",
         )
     except httpx.HTTPError as exc:
         logger.error("Gateway HTTP error → %s: %s", upstream_url, exc)
@@ -319,6 +367,18 @@ async def proxy_request(
 
     # Build the response, stripping upstream hop-by-hop headers
     resp_headers = _filter_headers(dict(upstream_resp.headers))
+    # httpx has already decompressed upstream_resp.content, so the upstream's
+    # content-encoding (e.g. gzip) and its compressed content-length no longer
+    # describe the body we send. Forwarding them makes clients fail to decode
+    # the response; Starlette recomputes content-length from the body.
+    for h in ("content-encoding", "content-length"):
+        resp_headers.pop(h, None)
+    resp_headers = {
+        k: v
+        for k, v in resp_headers.items()
+        if k.lower() not in _UPSTREAM_ONLY_RESPONSE_HEADERS
+        and not k.lower().startswith("access-control-")
+    }
     resp_headers["x-gateway-upstream"] = target_url
     resp_headers["x-gateway-api-id"] = str(api_id)
 

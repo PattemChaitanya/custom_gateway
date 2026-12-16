@@ -39,7 +39,9 @@ import type {
   PolicyConfig,
   ServiceInstance,
 } from "../services/miniCloud";
+import useTabParam from "../hooks/useTabParam";
 
+import Notice from "../components/Notice";
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -131,7 +133,7 @@ function ControlLoopTab() {
 
   return (
     <Stack spacing={2}>
-      {msg && <Alert severity={msg.type}>{msg.text}</Alert>}
+      <Notice show={msg} severity={msg?.type}>{msg?.text}</Notice>
 
       {/* Status cards */}
       <Grid container spacing={2}>
@@ -341,7 +343,7 @@ function ServicesTab() {
 
   return (
     <Stack spacing={3}>
-      {msg && <Alert severity={msg.type}>{msg.text}</Alert>}
+      <Notice show={msg} severity={msg?.type}>{msg?.text}</Notice>
 
       {/* Register */}
       <Box>
@@ -554,7 +556,7 @@ function SchedulerTab() {
 
   return (
     <Stack spacing={3}>
-      {msg && <Alert severity={msg.type as any}>{msg.text}</Alert>}
+      <Notice show={msg} severity={msg?.type as any}>{msg?.text}</Notice>
 
       <Box>
         <SectionTitle>Enqueue Job</SectionTitle>
@@ -699,7 +701,7 @@ function AutoscalerTab() {
 
   return (
     <Stack spacing={3}>
-      {msg && <Alert severity={msg.type}>{msg.text}</Alert>}
+      <Notice show={msg} severity={msg?.type}>{msg?.text}</Notice>
 
       <Box>
         <SectionTitle>Evaluate Autoscaler Signal</SectionTitle>
@@ -844,7 +846,7 @@ function PoliciesTab() {
 
   return (
     <Stack spacing={2}>
-      {msg && <Alert severity={msg.type}>{msg.text}</Alert>}
+      <Notice show={msg} severity={msg?.type}>{msg?.text}</Notice>
       {validation && validation.errors.length > 0 && (
         <Alert severity="warning">
           {validation.errors.map((err, i) => (
@@ -926,7 +928,7 @@ function FailureInjectionTab() {
 
   return (
     <Stack spacing={3}>
-      {msg && <Alert severity={msg.type}>{msg.text}</Alert>}
+      <Notice show={msg} severity={msg?.type}>{msg?.text}</Notice>
       {lastResult !== null && (
         <JsonBlock value={lastResult as Record<string, unknown>} />
       )}
@@ -1195,7 +1197,7 @@ function GatewayLinkTab() {
 
   return (
     <Stack spacing={3}>
-      {msg && <Alert severity={msg.type}>{msg.text}</Alert>}
+      <Notice show={msg} severity={msg?.type}>{msg?.text}</Notice>
 
       <Alert severity="info" variant="outlined">
         Link any registered API to a mini-cloud service. After linking, every
@@ -1367,8 +1369,10 @@ const TABS = [
   { label: "Gateway Link" },
 ];
 
+const TAB_LABELS = TABS.map((t) => t.label);
+
 export default function MiniCloud() {
-  const [tab, setTab] = useState(0);
+  const [tab, setTab] = useTabParam(TAB_LABELS);
 
   return (
     <PageWrapper maxWidth="lg">

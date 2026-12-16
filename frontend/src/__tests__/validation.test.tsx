@@ -27,19 +27,16 @@ describe('Client-side validation', () => {
     );
 
     // invalid email
-    fireEvent.change(screen.getByPlaceholderText(/email/i), { target: { value: 'bad-email' } });
-
-    // use the first password input for the main password field
-    const pw = screen.getAllByPlaceholderText(/password/i);
-    fireEvent.change(pw[0], { target: { value: '123' } });
-    fireEvent.change(pw[1], { target: { value: '123' } });
+    fireEvent.change(screen.getByLabelText(/^email/i), { target: { value: 'bad-email' } });
+    fireEvent.change(screen.getByLabelText(/^password/i), { target: { value: '123' } });
+    fireEvent.change(screen.getByLabelText(/^confirm password/i), { target: { value: '123' } });
 
     // do not check terms
-    fireEvent.click(screen.getByRole('button', { name: /register now/i }));
+    fireEvent.click(screen.getByRole('button', { name: /create account/i }));
 
     expect(await screen.findByText(/Enter a valid email/i)).toBeTruthy();
-    expect(await screen.findByText(/Password must be at least 6 characters/i)).toBeTruthy();
-    expect(await screen.findByText(/Please accept Terms of Use/i)).toBeTruthy();
+    expect(await screen.findByText(/At least 8 characters/i)).toBeTruthy();
+    expect(await screen.findByText(/Please accept the Terms of Use/i)).toBeTruthy();
   });
 
   test('Register shows password mismatch error', async () => {
@@ -49,11 +46,10 @@ describe('Client-side validation', () => {
       </BrowserRouter>
     );
 
-    const pw = screen.getAllByPlaceholderText(/password/i);
-    fireEvent.change(pw[0], { target: { value: 'password1' } });
-    fireEvent.change(pw[1], { target: { value: 'password2' } });
-    fireEvent.click(screen.getByRole('button', { name: /register now/i }));
+    fireEvent.change(screen.getByLabelText(/^password/i), { target: { value: 'password1' } });
+    fireEvent.change(screen.getByLabelText(/^confirm password/i), { target: { value: 'password2' } });
+    fireEvent.click(screen.getByRole('button', { name: /create account/i }));
 
-    expect(await screen.findByText(/Passwords do not match/i)).toBeTruthy();
+    expect(await screen.findByText(/Passwords don't match/i)).toBeTruthy();
   });
 });

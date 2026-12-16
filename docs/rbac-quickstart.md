@@ -1,142 +1,97 @@
-# RBAC System Quick Start
+# RBAC Quick Start
 
-## Quick Setup (3 steps)
+Roles and permissions in five minutes. Full reference: [rbac-authorization-guide.md](rbac-authorization-guide.md). How accounts fit in: [multi-tenancy-and-accounts.md](multi-tenancy-and-accounts.md).
 
-### 1. Run Migrations
+## 1. Start the backend
+
 ```powershell
 cd backend
 alembic upgrade head
-```
-
-### 2. Seed Roles & Permissions
-```powershell
-python scripts\seed_rbac.py
-```
-
-### 3. Register First User (Gets Admin Access)
-```powershell
-# Start the server
 uvicorn app.main:app --reload
+```
 
-# Then in another terminal or using Postman/curl:
-curl -X POST http://localhost:8000/auth/register \
-  -H "Content-Type: application/json" \
+The default permissions and roles are **seeded automatically on every start** (idempotent; only missing rows are added). `python scripts\seed_rbac.py` and `POST /api/admin/init-rbac` still exist if you want to seed by hand.
+
+## 2. Create the platform superuser
+
+The first user ever registered becomes a superuser with the `admin` role.
+
+```powershell
+curl -X POST http://localhost:8000/auth/register `
+  -H "Content-Type: application/json" `
   -d '{"email": "admin@example.com", "password": "SecurePassword123"}'
 ```
 
-## Verification
+## 3. Create an account owner and a member
 
-### Test Admin Access
 ```powershell
-# Login
-curl -X POST http://localhost:8000/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"email": "admin@example.com", "password": "SecurePassword123"}'
+# Root owner of a new account "jane" (role: owner)
+curl -X POST http://localhost:8000/auth/register -H "Content-Type: application/json" `
+  -d '{"email": "jane@acme.io", "password": "Password123", "create_account": true, "account_name": "Acme"}'
 
-# Copy the access_token from response, then:
-
-# Check your user info
-curl -X GET http://localhost:8000/user/me \
-  -H "Authorization: Bearer YOUR_ACCESS_TOKEN"
-
-# Should show:
-# - is_superuser: true
-# - roles: ["admin"]
-# - permissions: [all permissions]
+# A pending user (no account yet)
+curl -X POST http://localhost:8000/auth/register -H "Content-Type: application/json" `
+  -d '{"email": "bob@acme.io", "password": "Password123"}'
 ```
 
-### Test RBAC Endpoints
+Sign in as Jane and add Bob to her account:
+
 ```powershell
-# List all roles
-curl -X GET http://localhost:8000/api/authorizers/roles \
-  -H "Authorization: Bearer YOUR_ACCESS_TOKEN"
+curl -X POST http://localhost:8000/auth/login -H "Content-Type: application/json" `
+  -d '{"email": "jane@acme.io", "password": "Password123"}'
+# copy access_token; find Jane's account_id with GET /auth/me
 
-# List all permissions  
-curl -X GET http://localhost:8000/api/authorizers/permissions \
-  -H "Authorization: Bearer YOUR_ACCESS_TOKEN"
-
-# Create a new user (as admin)
-curl -X POST http://localhost:8000/auth/register \
-  -H "Content-Type: application/json" \
-  -d '{"email": "user2@example.com", "password": "Password123"}'
-
-# Assign developer role to user 2
-curl -X POST http://localhost:8000/api/authorizers/users/assign-role \
-  -H "Authorization: Bearer YOUR_ACCESS_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"user_id": 2, "role_id": 2}'
+curl -X POST http://localhost:8000/api/accounts/<account_id>/members `
+  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" `
+  -d '{"email": "bob@acme.io", "role": "developer"}'
 ```
 
-## Default Roles
+Until he is added, Bob gets 403 on everything except `/auth/*` and `/user/me`.
 
-| Role | Permissions | Use Case |
-|------|-------------|----------|
-| **admin** | All permissions | System administrators |
-| **developer** | Create/edit APIs, keys, connectors | API developers |
-| **editor** | Edit existing resources | Content editors |
-| **viewer** | Read-only access | Auditors, report viewers |
+## 4. Check who you are
 
-## Common Tasks
+```powershell
+curl http://localhost:8000/auth/me -H "Authorization: Bearer <token>"
+```
 
-### Create Custom Role
-```bash
+Returns `id`, `email`, `is_superuser`, `account_id`, `roles`, `permissions`.
+
+## Default roles
+
+| Role | Scope | Can |
+|---|---|---|
+| `admin` | Platform | Everything, including `controlplane:write`. Only a superuser can grant it |
+| `owner` | Account root | Everything inside its account: APIs, users, keys, roles (custom ones), secrets, connectors; reads the mini-cloud |
+| `developer` | Account | Create/edit APIs, keys and connectors; read secrets; read the mini-cloud. No deletes |
+| `editor` | Account | Read and update APIs; read keys |
+| `viewer` | Account | Read APIs and keys |
+
+Superusers bypass all permission checks.
+
+## Common tasks
+
+```http
+# Custom role for your account (can only include permissions you hold yourself)
 POST /api/authorizers/roles
-{
-  "name": "api_manager",
-  "description": "Manages APIs only",
-  "permissions": ["api:create", "api:read", "api:update", "api:delete", "api:list"]
-}
-```
+{ "name": "qa", "description": "QA team", "permissions": ["api:read", "api:list", "key:read"] }
 
-### Assign Role to User
-```bash
-POST /api/authorizers/users/assign-role
-{
-  "user_id": 3,
-  "role_id": 2
-}
-```
+# Set a user's complete role list
+PUT /api/authorizers/users/{user_id}/roles
+{ "role_ids": [3, 7] }
 
-### Check User Permissions
-```bash
-GET /user/{user_id}
-# Returns user with roles and permissions
-```
-
-## Environment Variables
-
-```bash
-# .env file
-GRANT_ADMIN_ON_REGISTER=false  # Set to true to make ALL users admin (dev only!)
-JWT_SECRET=your-secret-key-here
-DATABASE_URL=postgresql+asyncpg://...
+# Change a member's single role
+PATCH /api/accounts/{account_id}/members/{user_id}
+{ "role": "editor" }
 ```
 
 ## Troubleshooting
 
-**Problem**: First user doesn't have admin
-- **Solution**: Delete the user and re-register, OR manually run:
-  ```sql
-  UPDATE users SET is_superuser = true, roles = 'admin' WHERE id = 1;
-  ```
-
-**Problem**: "Table doesn't exist" errors
-- **Solution**: Run migrations: `alembic upgrade head`
-
-**Problem**: No default roles/permissions
-- **Solution**: Run seed script: `python scripts\seed_rbac.py`
-
-**Problem**: Permission denied errors
-- **Solution**: Check user's roles: `GET /user/me`
-
-## Next Steps
-
-1. Read full guide: [docs/rbac-authorization-guide.md](rbac-authorization-guide.md)
-2. Implement permission checks in your endpoints
-3. Create custom roles for your team
-4. Set up audit logging for security
-5. Configure frontend to show/hide features based on permissions
-
-## Support
-
-For detailed documentation, see: `docs/rbac-authorization-guide.md`
+| Symptom | Cause / fix |
+|---|---|
+| 403 *"not a member of any account yet"* | User signed up without an account. An owner adds them via Members, or they sign up again with a different email and tick "root user of your own account" |
+| 403 *"Forbidden: 'x:y' permission required"* | Their roles lack it. Check `GET /auth/me` |
+| 403 *"Platform roles are shared by every account…"* | Only superusers edit platform roles; create a custom role instead |
+| 422 *"You can't grant permissions you don't have"* | A custom role can only contain permissions its creator holds, plus the account's custom permissions |
+| 409 *"… is the root owner of this account"* | The root owner can't be demoted, removed, deactivated or deleted |
+| 404 on something that exists | It belongs to another account; isolation reports it as not found |
+| No roles exist at all | Check the startup log for "Failed to initialize RBAC roles"; run `POST /api/admin/init-rbac` as superuser |

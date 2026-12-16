@@ -11,6 +11,9 @@ class APIMeta(BaseModel):
     type: Optional[str] = None
     resource: Optional[Dict[str, Any]] = None
     config: Optional[Dict[str, Any]] = None
+    # Lifecycle: draft | active | deprecated. Read-only here; it changes via
+    # deployments (draft ↔ active) or PATCH /apis/{id}/status.
+    status: Optional[str] = None
     created_at: Optional[str] = Field(None, alias="createdAt")
     updated_at: Optional[str] = Field(None, alias="updatedAt")
 

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import {
   Box,
   Button,
@@ -14,8 +14,9 @@ import {
   TableHead,
   TableRow,
   Typography,
-  Alert,
   Tooltip,
+  MenuItem,
+  TextField,
 } from "@mui/material";
 import {
   Add as AddIcon,
@@ -46,7 +47,27 @@ import {
 } from "./Authorizers/index";
 import { useQueryCache } from "../hooks/useQueryCache";
 import { TableSkeleton } from "../components/Skeletons";
+import useTabParam from "../hooks/useTabParam";
+import { usePermissions } from "../hooks/usePermissions";
+import { apiErrorText } from "./apiDetail/validation";
+import { useAuthStore } from "../hooks/useAuth";
+import type { Scope } from "../services/authorizers";
 
+type ScopeFilter = "all" | Scope;
+const SCOPE_OPTIONS: { value: ScopeFilter; label: string }[] = [
+  { value: "all", label: "All" },
+  { value: "platform", label: "Platform owned" },
+  { value: "custom", label: "Custom (this account)" },
+];
+
+const ScopeChip = ({ scope }: { scope?: Scope }) =>
+  scope === "custom" ? (
+    <Chip label="Custom" size="small" color="secondary" variant="outlined" />
+  ) : (
+    <Chip label="Platform" size="small" variant="outlined" />
+  );
+
+import Notice from "../components/Notice";
 interface TabPanelProps {
   children?: React.ReactNode;
   index: number;
@@ -69,10 +90,16 @@ function TabPanel(props: TabPanelProps) {
   );
 }
 
+const AUTHORIZER_TABS = ["Roles", "Permissions", "Users"] as const;
+
 const Authorizers: React.FC = () => {
-  const [tabValue, setTabValue] = useState(0);
+  const [tabValue, setTabValue] = useTabParam(AUTHORIZER_TABS);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const { hasPermission, isSuperuser, getPermissions } = usePermissions();
+  const accountId = useAuthStore((st) => st.profile?.account_id ?? null);
+  const [roleScope, setRoleScope] = useState<ScopeFilter>("all");
+  const [permScope, setPermScope] = useState<ScopeFilter>("all");
 
   // Cached queries per tab
   const {
@@ -98,14 +125,22 @@ const Authorizers: React.FC = () => {
     refetch: refetchUsers,
   } = useQueryCache<User[]>("authorizer-users", () => userService.listUsers());
 
-  const loading =
-    tabValue === 0
-      ? rolesLoading
-      : tabValue === 1
-        ? permissionsLoading
-        : usersLoading;
   const fetchError = rolesError || permissionsError || usersError;
   const displayError = fetchError || error;
+
+  const shownRoles = roleScope === "all" ? roles : roles.filter((r) => (r.scope ?? "platform") === roleScope);
+  const shownPerms = permScope === "all" ? permissions : permissions.filter((p) => (p.scope ?? "platform") === permScope);
+  // Superusers without an account create platform rows; everyone else custom ones
+  const createsPlatform = isSuperuser && !accountId;
+  const canEditRow = (scope?: Scope) => isSuperuser || scope === "custom";
+  // What a role may grant: your own permissions plus your account's custom ones
+  const grantable = useMemo(
+    () =>
+      isSuperuser
+        ? null
+        : new Set([...getPermissions(), ...permissions.filter((p) => p.scope === "custom").map((p) => p.name)]),
+    [isSuperuser, getPermissions, permissions],
+  );
 
   // Role dialog state
   const [roleDialogOpen, setRoleDialogOpen] = useState(false);
@@ -132,9 +167,7 @@ const Authorizers: React.FC = () => {
   const [editFormData, setEditFormData] = useState<UserUpdate>({});
   const [detailsDialogOpen, setDetailsDialogOpen] = useState(false);
   const [selectedUser, setSelectedUser] = useState<UserWithRoles | null>(null);
-  const [assignRoleDialogOpen, setAssignRoleDialogOpen] = useState(false);
-  const [assignRoleUserId, setAssignRoleUserId] = useState<number | null>(null);
-  const [selectedRoleId, setSelectedRoleId] = useState<number | string>("");
+  const [assignUser, setAssignUser] = useState<User | null>(null);
 
   // Delete dialogs
   const [deleteRoleDialogOpen, setDeleteRoleDialogOpen] = useState(false);
@@ -184,9 +217,8 @@ const Authorizers: React.FC = () => {
 
       handleCloseRoleDialog();
       refetchRoles();
-      setTimeout(() => setSuccess(null), 3000);
     } catch (err: any) {
-      setError(err.response?.data?.detail || "Failed to save role");
+      setError(apiErrorText(err) || "Failed to save role");
     }
   };
 
@@ -199,9 +231,8 @@ const Authorizers: React.FC = () => {
       setDeleteRoleDialogOpen(false);
       setRoleToDelete(null);
       refetchRoles();
-      setTimeout(() => setSuccess(null), 3000);
     } catch (err: any) {
-      setError(err.response?.data?.detail || "Failed to delete role");
+      setError(apiErrorText(err) || "Failed to delete role");
     }
   };
 
@@ -209,8 +240,8 @@ const Authorizers: React.FC = () => {
   const handleOpenPermissionDialog = () => {
     setPermissionFormData({
       name: "",
-      resource: "api",
-      action: "read",
+      resource: "",
+      action: "",
       description: "",
     });
     setPermissionDialogOpen(true);
@@ -227,9 +258,8 @@ const Authorizers: React.FC = () => {
 
       handleClosePermissionDialog();
       refetchPermissions();
-      setTimeout(() => setSuccess(null), 3000);
     } catch (err: any) {
-      setError(err.response?.data?.detail || "Failed to create permission");
+      setError(apiErrorText(err) || "Failed to create permission");
     }
   };
 
@@ -242,9 +272,8 @@ const Authorizers: React.FC = () => {
       setDeletePermissionDialogOpen(false);
       setPermissionToDelete(null);
       refetchPermissions();
-      setTimeout(() => setSuccess(null), 3000);
     } catch (err: any) {
-      setError(err.response?.data?.detail || "Failed to delete permission");
+      setError(apiErrorText(err) || "Failed to delete permission");
     }
   };
 
@@ -255,7 +284,7 @@ const Authorizers: React.FC = () => {
       setSelectedUser(detailedUser);
       setDetailsDialogOpen(true);
     } catch (err: any) {
-      setError(err.response?.data?.detail || "Failed to load user details");
+      setError(apiErrorText(err) || "Failed to load user details");
     }
   };
 
@@ -264,7 +293,7 @@ const Authorizers: React.FC = () => {
     setEditFormData({
       email: user.email,
       is_active: user.is_active,
-      is_superuser: user.is_superuser,
+      ...(isSuperuser ? { is_superuser: user.is_superuser } : {}),
     });
     setEditDialogOpen(true);
   };
@@ -283,38 +312,8 @@ const Authorizers: React.FC = () => {
       setSuccess("User updated successfully");
       handleCloseEditDialog();
       refetchUsers();
-      setTimeout(() => setSuccess(null), 3000);
     } catch (err: any) {
-      setError(err.response?.data?.detail || "Failed to update user");
-    }
-  };
-
-  const handleOpenAssignRoleDialog = (userId: number) => {
-    setAssignRoleUserId(userId);
-    setSelectedRoleId("");
-    setAssignRoleDialogOpen(true);
-  };
-
-  const handleCloseAssignRoleDialog = () => {
-    setAssignRoleDialogOpen(false);
-    setAssignRoleUserId(null);
-    setSelectedRoleId("");
-  };
-
-  const handleAssignRole = async () => {
-    if (!assignRoleUserId || !selectedRoleId) return;
-
-    try {
-      await authorizersService.assignRoleToUser({
-        user_id: assignRoleUserId,
-        role_id: Number(selectedRoleId),
-      });
-      setSuccess("Role assigned successfully");
-      handleCloseAssignRoleDialog();
-      refetchUsers();
-      setTimeout(() => setSuccess(null), 3000);
-    } catch (err: any) {
-      setError(err.response?.data?.detail || "Failed to assign role");
+      setError(apiErrorText(err) || "Failed to update user");
     }
   };
 
@@ -327,9 +326,8 @@ const Authorizers: React.FC = () => {
       setDeleteDialogOpen(false);
       setUserToDelete(null);
       refetchUsers();
-      setTimeout(() => setSuccess(null), 3000);
     } catch (err: any) {
-      setError(err.response?.data?.detail || "Failed to delete user");
+      setError(apiErrorText(err) || "Failed to delete user");
     }
   };
 
@@ -343,43 +341,59 @@ const Authorizers: React.FC = () => {
           mb: 3,
         }}
       >
-        <Typography variant="h4">Authorizers (RBAC)</Typography>
-        <Button
-          variant="contained"
-          startIcon={<AddIcon />}
-          onClick={() => {
-            if (tabValue === 0) handleOpenRoleDialog();
-            else if (tabValue === 1) handleOpenPermissionDialog();
-          }}
-        >
-          Add {tabValue === 0 ? "Role" : tabValue === 1 ? "Permission" : ""}
-        </Button>
+        <Typography variant="h4">Authorizers</Typography>
+        {tabValue < 2 && (
+          <Box sx={{ display: "flex", gap: 1, alignItems: "center", flexWrap: "wrap" }}>
+            <TextField
+              select
+              size="small"
+              label="Show"
+              value={tabValue === 0 ? roleScope : permScope}
+              onChange={(e) =>
+                (tabValue === 0 ? setRoleScope : setPermScope)(e.target.value as ScopeFilter)
+              }
+              sx={{ minWidth: 200 }}
+              inputProps={{ "aria-label": `Filter ${tabValue === 0 ? "roles" : "permissions"} by owner` }}
+            >
+              {SCOPE_OPTIONS.map((o) => (
+                <MenuItem key={o.value} value={o.value}>
+                  {o.label}
+                </MenuItem>
+              ))}
+            </TextField>
+            {hasPermission("role:create") && (
+              <Button
+                variant="contained"
+                startIcon={<AddIcon />}
+                onClick={() => (tabValue === 0 ? handleOpenRoleDialog() : handleOpenPermissionDialog())}
+              >
+                Add {tabValue === 0 ? "Role" : "Permission"}
+              </Button>
+            )}
+          </Box>
+        )}
       </Box>
 
-      {displayError && (
-        <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError(null)}>
+      <Notice show={displayError} severity="error" sx={{ mb: 2 }} onClose={() => setError(null)}>
           {displayError}
-        </Alert>
-      )}
+        </Notice>
 
-      {success && (
-        <Alert
+      <Notice show={success}
           severity="success"
           sx={{ mb: 2 }}
           onClose={() => setSuccess(null)}
         >
           {success}
-        </Alert>
-      )}
+        </Notice>
 
       <Card>
         <Tabs
           value={tabValue}
           onChange={(_, newValue) => setTabValue(newValue)}
         >
-          <Tab label="Roles" />
-          <Tab label="Permissions" />
-          <Tab label="Users" />
+          {AUTHORIZER_TABS.map((label) => (
+            <Tab key={label} label={label} />
+          ))}
         </Tabs>
 
         {/* Roles Tab */}
@@ -392,6 +406,7 @@ const Authorizers: React.FC = () => {
                 <TableHead>
                   <TableRow>
                     <TableCell>Name</TableCell>
+                    <TableCell>Owner</TableCell>
                     <TableCell>Description</TableCell>
                     <TableCell>Permissions</TableCell>
                     <TableCell>Created</TableCell>
@@ -399,18 +414,19 @@ const Authorizers: React.FC = () => {
                   </TableRow>
                 </TableHead>
                 <TableBody>
-                  {roles.length === 0 ? (
+                  {shownRoles.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={5} align="center">
+                      <TableCell colSpan={6} align="center">
                         <Typography color="textSecondary">
-                          No roles found
+                          {roleScope === "custom" ? "No custom roles yet" : "No roles found"}
                         </Typography>
                       </TableCell>
                     </TableRow>
                   ) : (
-                    roles.map((role) => (
+                    shownRoles.map((role) => (
                       <TableRow key={role.id}>
-                        <TableCell>{role.name}</TableCell>
+                        <TableCell sx={{ fontWeight: 600 }}>{role.name}</TableCell>
+                        <TableCell><ScopeChip scope={role.scope} /></TableCell>
                         <TableCell>{role.description || "-"}</TableCell>
                         <TableCell>
                           <Box
@@ -431,23 +447,35 @@ const Authorizers: React.FC = () => {
                           {new Date(role.created_at).toLocaleDateString()}
                         </TableCell>
                         <TableCell align="right">
-                          <IconButton
-                            size="small"
-                            color="primary"
-                            onClick={() => handleOpenRoleDialog(role)}
-                          >
-                            <EditIcon />
-                          </IconButton>
-                          <IconButton
-                            size="small"
-                            color="error"
-                            onClick={() => {
-                              setRoleToDelete(role.id);
-                              setDeleteRoleDialogOpen(true);
-                            }}
-                          >
-                            <DeleteIcon />
-                          </IconButton>
+                          <Tooltip title={canEditRow(role.scope) ? "Edit role" : "Platform roles are managed by the platform team"}>
+                            <span>
+                              <IconButton
+                                size="small"
+                                color="primary"
+                                aria-label={`Edit role ${role.name}`}
+                                disabled={!canEditRow(role.scope) || !hasPermission("role:update")}
+                                onClick={() => handleOpenRoleDialog(role)}
+                              >
+                                <EditIcon />
+                              </IconButton>
+                            </span>
+                          </Tooltip>
+                          <Tooltip title={canEditRow(role.scope) ? "Delete role" : "Platform roles are managed by the platform team"}>
+                            <span>
+                              <IconButton
+                                size="small"
+                                color="error"
+                                aria-label={`Delete role ${role.name}`}
+                                disabled={!canEditRow(role.scope) || !hasPermission("role:delete")}
+                                onClick={() => {
+                                  setRoleToDelete(role.id);
+                                  setDeleteRoleDialogOpen(true);
+                                }}
+                              >
+                                <DeleteIcon />
+                              </IconButton>
+                            </span>
+                          </Tooltip>
                         </TableCell>
                       </TableRow>
                     ))
@@ -468,6 +496,7 @@ const Authorizers: React.FC = () => {
                 <TableHead>
                   <TableRow>
                     <TableCell>Name</TableCell>
+                    <TableCell>Owner</TableCell>
                     <TableCell>Resource</TableCell>
                     <TableCell>Action</TableCell>
                     <TableCell>Description</TableCell>
@@ -476,18 +505,19 @@ const Authorizers: React.FC = () => {
                   </TableRow>
                 </TableHead>
                 <TableBody>
-                  {permissions.length === 0 ? (
+                  {shownPerms.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={6} align="center">
+                      <TableCell colSpan={7} align="center">
                         <Typography color="textSecondary">
-                          No permissions found
+                          {permScope === "custom" ? "No custom permissions yet" : "No permissions found"}
                         </Typography>
                       </TableCell>
                     </TableRow>
                   ) : (
-                    permissions.map((permission) => (
+                    shownPerms.map((permission) => (
                       <TableRow key={permission.id}>
-                        <TableCell>{permission.name}</TableCell>
+                        <TableCell sx={{ fontWeight: 600 }}>{permission.name}</TableCell>
+                        <TableCell><ScopeChip scope={permission.scope} /></TableCell>
                         <TableCell>
                           <Chip
                             label={permission.resource}
@@ -507,16 +537,22 @@ const Authorizers: React.FC = () => {
                           {new Date(permission.created_at).toLocaleDateString()}
                         </TableCell>
                         <TableCell align="right">
-                          <IconButton
-                            size="small"
-                            color="error"
-                            onClick={() => {
-                              setPermissionToDelete(permission.id);
-                              setDeletePermissionDialogOpen(true);
-                            }}
-                          >
-                            <DeleteIcon />
-                          </IconButton>
+                          <Tooltip title={canEditRow(permission.scope) ? "Delete permission" : "Platform permissions are managed by the platform team"}>
+                            <span>
+                              <IconButton
+                                size="small"
+                                color="error"
+                                aria-label={`Delete permission ${permission.name}`}
+                                disabled={!canEditRow(permission.scope) || !hasPermission("role:delete")}
+                                onClick={() => {
+                                  setPermissionToDelete(permission.id);
+                                  setDeletePermissionDialogOpen(true);
+                                }}
+                              >
+                                <DeleteIcon />
+                              </IconButton>
+                            </span>
+                          </Tooltip>
                         </TableCell>
                       </TableRow>
                     ))
@@ -538,7 +574,7 @@ const Authorizers: React.FC = () => {
                   <TableRow>
                     <TableCell>Email</TableCell>
                     <TableCell>Status</TableCell>
-                    <TableCell>Superuser</TableCell>
+                    {isSuperuser && <TableCell>Superuser</TableCell>}
                     <TableCell>Roles</TableCell>
                     <TableCell>Created</TableCell>
                     <TableCell align="right">Actions</TableCell>
@@ -547,7 +583,7 @@ const Authorizers: React.FC = () => {
                 <TableBody>
                   {users.length === 0 ? (
                     <TableRow>
-                      <TableCell colSpan={6} align="center">
+                      <TableCell colSpan={isSuperuser ? 6 : 5} align="center">
                         <Typography color="textSecondary">
                           No users found
                         </Typography>
@@ -556,7 +592,14 @@ const Authorizers: React.FC = () => {
                   ) : (
                     users.map((user) => (
                       <TableRow key={user.id}>
-                        <TableCell>{user.email}</TableCell>
+                        <TableCell>
+                          {user.email}
+                          {user.is_root && (
+                            <Tooltip title="Created this account. Can't be removed, deactivated, deleted or lose the owner role.">
+                              <Chip label="Root" size="small" color="warning" sx={{ ml: 1 }} />
+                            </Tooltip>
+                          )}
+                        </TableCell>
                         <TableCell>
                           <Chip
                             label={user.is_active ? "Active" : "Inactive"}
@@ -564,19 +607,25 @@ const Authorizers: React.FC = () => {
                             size="small"
                           />
                         </TableCell>
+                        {isSuperuser && (
+                          <TableCell>
+                            {user.is_superuser ? (
+                              <Chip label="Yes" color="error" size="small" />
+                            ) : (
+                              <Chip label="No" variant="outlined" size="small" />
+                            )}
+                          </TableCell>
+                        )}
                         <TableCell>
-                          {user.is_superuser ? (
-                            <Chip label="Yes" color="error" size="small" />
-                          ) : (
-                            <Chip label="No" variant="outlined" size="small" />
-                          )}
-                        </TableCell>
-                        <TableCell>
-                          <Chip
-                            label={user.roles || "No roles"}
-                            size="small"
-                            variant="outlined"
-                          />
+                          <Box sx={{ display: "flex", gap: 0.5, flexWrap: "wrap" }}>
+                            {(user.roles || "").split(",").filter(Boolean).length === 0 ? (
+                              <Chip label="No roles" size="small" variant="outlined" />
+                            ) : (
+                              (user.roles || "").split(",").filter(Boolean).map((r) => (
+                                <Chip key={r} label={r} size="small" variant="outlined" />
+                              ))
+                            )}
+                          </Box>
                         </TableCell>
                         <TableCell>
                           {user.created_at
@@ -601,28 +650,33 @@ const Authorizers: React.FC = () => {
                               <EditIcon />
                             </IconButton>
                           </Tooltip>
-                          <Tooltip title="Assign Role">
-                            <IconButton
-                              size="small"
-                              color="secondary"
-                              onClick={() =>
-                                handleOpenAssignRoleDialog(user.id)
-                              }
-                            >
-                              <PersonAddIcon />
-                            </IconButton>
-                          </Tooltip>
-                          <Tooltip title="Delete User">
-                            <IconButton
-                              size="small"
-                              color="error"
-                              onClick={() => {
-                                setUserToDelete(user);
-                                setDeleteDialogOpen(true);
-                              }}
-                            >
-                              <DeleteIcon />
-                            </IconButton>
+                          {hasPermission("role:assign") && (
+                            <Tooltip title="Roles">
+                              <IconButton
+                                size="small"
+                                color="secondary"
+                                aria-label={`Roles for ${user.email}`}
+                                onClick={() => setAssignUser(user)}
+                              >
+                                <PersonAddIcon />
+                              </IconButton>
+                            </Tooltip>
+                          )}
+                          <Tooltip title={user.is_root ? "The account root can't be deleted" : "Delete User"}>
+                            <span>
+                              <IconButton
+                                size="small"
+                                color="error"
+                                aria-label={`Delete ${user.email}`}
+                                disabled={!!user.is_root}
+                                onClick={() => {
+                                  setUserToDelete(user);
+                                  setDeleteDialogOpen(true);
+                                }}
+                              >
+                                <DeleteIcon />
+                              </IconButton>
+                            </span>
                           </Tooltip>
                         </TableCell>
                       </TableRow>
@@ -644,6 +698,7 @@ const Authorizers: React.FC = () => {
         formData={roleFormData}
         onFormDataChange={setRoleFormData}
         permissions={permissions}
+        grantable={grantable}
       />
 
       {/* Permission Create Dialog */}
@@ -653,6 +708,7 @@ const Authorizers: React.FC = () => {
         onSubmit={handleSubmitPermission}
         formData={permissionFormData}
         onFormDataChange={setPermissionFormData}
+        isPlatform={createsPlatform}
       />
 
       {/* User Edit Dialog */}
@@ -663,6 +719,7 @@ const Authorizers: React.FC = () => {
         editingUser={editingUser}
         formData={editFormData}
         onFormDataChange={setEditFormData}
+        canSetSuperuser={isSuperuser}
       />
 
       {/* User Details Dialog */}
@@ -670,16 +727,21 @@ const Authorizers: React.FC = () => {
         open={detailsDialogOpen}
         onClose={() => setDetailsDialogOpen(false)}
         user={selectedUser}
+        showSuperuser={isSuperuser}
       />
 
-      {/* Assign Role Dialog */}
+      {/* Roles for a user (multi-select, current roles pre-ticked) */}
       <AssignRoleDialog
-        open={assignRoleDialogOpen}
-        onClose={handleCloseAssignRoleDialog}
-        onSubmit={handleAssignRole}
+        open={!!assignUser}
+        user={assignUser}
         roles={roles}
-        selectedRoleId={selectedRoleId}
-        onSelectedRoleIdChange={setSelectedRoleId}
+        isSuperuser={isSuperuser}
+        onClose={() => setAssignUser(null)}
+        onSaved={(msg) => {
+          setAssignUser(null);
+          setSuccess(msg);
+          refetchUsers();
+        }}
       />
 
       {/* Delete Role Confirmation */}

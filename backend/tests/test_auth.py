@@ -18,9 +18,10 @@ def test_register_and_login_and_me(client):
     # register
     payload = {"email": "alice@example.com", "password": "secret"}
     r = client.post("/auth/register", json=payload)
-    assert r.status_code == 200
-    data = r.json()
-    assert data.get("message") == "User registered" or data.get("error") == "user_exists"
+    # 409 when a previous run already registered this email
+    assert r.status_code in (200, 409)
+    if r.status_code == 200:
+        assert r.json().get("message") == "User registered"
 
     # login
     r = client.post("/auth/login", json=payload)

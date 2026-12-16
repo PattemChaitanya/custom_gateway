@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel, Field
 from app.db.connector import get_db
 from app.connectors.manager import ConnectorManager
+from app.api.tenancy import tenant_filter
 from app.authorizers.rbac import require_permission
 
 router = APIRouter(prefix="/api/connectors", tags=["Connectors"])
@@ -75,7 +76,11 @@ async def create_connector(
     Requires authentication. Creates a connector configuration that can be used
     to connect to external services (databases, queues, storage).
     """
-    manager = ConnectorManager(db)
+    manager = ConnectorManager(db, account_id=tenant_filter(current_user))
+    if connector_data.api_id is not None:
+        # Can only attach a connector to one of your own account's APIs.
+        from app.api.apis._helpers import get_api_or_404
+        await get_api_or_404(db, connector_data.api_id, account_id=manager.account_id)
 
     try:
         connector = await manager.create_connector(
@@ -112,7 +117,7 @@ async def list_connectors(
 
     Optionally filter by API ID.
     """
-    manager = ConnectorManager(db)
+    manager = ConnectorManager(db, account_id=tenant_filter(current_user))
 
     try:
         connectors = await manager.list_connectors(api_id=api_id)
@@ -143,7 +148,7 @@ async def get_connector(
     current_user=Depends(require_permission("connector:read")),
 ):
     """Get a specific connector by ID."""
-    manager = ConnectorManager(db)
+    manager = ConnectorManager(db, account_id=tenant_filter(current_user))
 
     connector = await manager.get_connector(connector_id)
 
@@ -172,7 +177,7 @@ async def update_connector(
     current_user=Depends(require_permission("connector:update")),
 ):
     """Update a connector."""
-    manager = ConnectorManager(db)
+    manager = ConnectorManager(db, account_id=tenant_filter(current_user))
 
     # Build update dict
     update_data = {}
@@ -211,7 +216,7 @@ async def delete_connector(
     current_user=Depends(require_permission("connector:delete")),
 ):
     """Delete a connector."""
-    manager = ConnectorManager(db)
+    manager = ConnectorManager(db, account_id=tenant_filter(current_user))
 
     success = await manager.delete_connector(connector_id)
 
@@ -235,7 +240,7 @@ async def test_connector(
 
     Attempts to connect to the external service and verify connectivity.
     """
-    manager = ConnectorManager(db)
+    manager = ConnectorManager(db, account_id=tenant_filter(current_user))
 
     try:
         result = await manager.test_connector(connector_id)

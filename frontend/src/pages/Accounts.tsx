@@ -42,6 +42,7 @@ import {
   type AccountUsage,
 } from "../services/accounts";
 
+import Notice from "../components/Notice";
 const PLAN_COLORS: Record<string, "default" | "primary" | "secondary"> = {
   free: "default",
   pro: "primary",
@@ -197,7 +198,7 @@ export default function Accounts() {
         </Button>
       </Box>
 
-      {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
+      <Notice show={error} severity="error" sx={{ mb: 2 }}>{error}</Notice>
 
       <TableContainer component={Paper} variant="outlined">
         <Table size="small">

@@ -122,8 +122,9 @@ async def create_schema(
 ) -> SchemaOut:
     """Create and attach a JSON Schema to an API for request body validation.
 
-    The gateway uses the **first** schema (by id) to validate inbound request
-    bodies for methods that carry a body (POST, PUT, PATCH).  Requests that
+    An API has at most one schema (409 if it already has one). The gateway
+    validates inbound request bodies for methods that carry a body
+    (POST, PUT, PATCH) against it.  Requests that
     fail validation receive a **422** response with validation details before
     any upstream call is made.
 
@@ -131,6 +132,14 @@ async def create_schema(
     activating validation (useful as a placeholder).
     """
     await get_api_or_404(db, api_id, account_id=getattr(current_user, "account_id", None))
+    existing = (await db.execute(
+        select(Schema.id).where(Schema.api_id == api_id).limit(1)
+    )).first()
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This API already has a schema. Request bodies are checked against one schema, so an API has at most one. Edit or delete the existing one instead.",
+        )
 
     schema = Schema(
         api_id=api_id,

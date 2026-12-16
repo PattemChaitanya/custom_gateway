@@ -74,6 +74,8 @@ async def create_deployment(
     """
     account_id = getattr(current_user, "account_id", None)
     await get_api_or_404(db, api_id, account_id=account_id)
+    from app.api.tenancy import ensure_environment_usable
+    await ensure_environment_usable(db, account_id, payload.environment_id)
     deployed_by: Optional[int] = getattr(current_user, "id", None)
 
     try:

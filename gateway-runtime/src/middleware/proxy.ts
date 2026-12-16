@@ -20,13 +20,14 @@ export function makeProxyMiddleware(route: GatewayRoute) {
     headers["x-forwarded-host"] = req.hostname;
 
     try {
-      const upstream = await fetch(url, {
-        method: req.method,
-        headers,
-        body: ["GET", "HEAD"].includes(req.method) ? undefined : JSON.stringify(req.body),
-        // @ts-expect-error — Node 18+ fetch supports duplex
-        duplex: "half",
-      });
+      // Only set body (and duplex) when there is one: with
+      // exactOptionalPropertyTypes, body: undefined is not allowed.
+      const init: RequestInit & { duplex?: "half" } = { method: req.method, headers };
+      if (!["GET", "HEAD"].includes(req.method)) {
+        init.body = JSON.stringify(req.body);
+        init.duplex = "half";
+      }
+      const upstream = await fetch(url, init);
 
       res.status(upstream.status);
       upstream.headers.forEach((value, key) => {

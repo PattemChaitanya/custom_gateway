@@ -35,6 +35,7 @@ async def get_current_user(
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid authentication credentials"
             )
+        _enforce_account_membership(request, user)
         # Convert dict to SimpleNamespace so both attribute and .get() access work
         if isinstance(user, dict):
             ns = SimpleNamespace(**user)
@@ -45,6 +46,29 @@ async def get_current_user(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Could not validate credentials"
         )
+
+
+# Endpoints a user without an account may still call: signing in/out and
+# reading their own profile (so the UI can explain why they're blocked).
+_NO_ACCOUNT_ALLOWED_PREFIXES = ("/auth/", "/user/me")
+
+
+def _enforce_account_membership(request: Request, user) -> None:
+    """Account isolation gate: a non-superuser must belong to an account.
+
+    Every tenant filter treats "no account" as "no filter" for superusers,
+    so letting an account-less normal user through would show them every
+    account's data. They get 403 instead, except on the allow-listed paths.
+    """
+    get = user.get if isinstance(user, dict) else (lambda k, d=None: getattr(user, k, d))
+    if get("is_active", True) is False:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This user has been deactivated")
+    if get("is_superuser") or get("account_id") is not None:
+        return
+    if request.url.path.startswith(_NO_ACCOUNT_ALLOWED_PREFIXES):
+        return
+    from app.api.tenancy import NO_ACCOUNT_DETAIL
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=NO_ACCOUNT_DETAIL)
 
 
 def require_role(role: str):

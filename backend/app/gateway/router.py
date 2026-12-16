@@ -49,6 +49,7 @@ from .resolver import (
     get_target_url,
     resolve_account_by_slug,
     resolve_api,
+    release_pool_backend,
     select_pool_backend,
     select_service_backend,
 )
@@ -106,6 +107,19 @@ async def _run_pipeline(
             detail=f"API with id={api_id} not found",
         )
 
+    # ── Step 1a: Legacy /gw/{api_id} route: the API's own account still
+    # applies. A suspended account's APIs stop answering, and the daily
+    # quota counts these requests too (it used to be bypassable this way).
+    if account is None and api.account_id is not None:
+        owner = await db.get(Account, api.account_id)
+        if owner is None or owner.status != "active":
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"API with id={api_id} not found",
+            )
+        await check_quota(db, owner)
+        account, account_id = owner, owner.id
+
     # ── Step 1b: Version enforcement ──────────────────────────────────────
     if version is not None:
         api_version = getattr(api, "version", None) or ""
@@ -150,6 +164,30 @@ async def _run_pipeline(
         )
     _url_source = "mini-cloud" if _svc_url else ("pool" if _pool_url else "static")
 
+    # A pool backend was picked: free its slot (least-connections) however
+    # the request ends, including when a check below rejects it.
+    try:
+        return await _checks_and_proxy(
+            request, db, api, api_id, path, env, account_id, account_slug,
+            target_url, _url_source, t_start,
+        )
+    finally:
+        release_pool_backend(api, _pool_url)
+
+
+async def _checks_and_proxy(
+    request: Request,
+    db: AsyncSession,
+    api,
+    api_id: int,
+    path: str,
+    env: Optional[str],
+    account_id: Optional[int],
+    account_slug: Optional[str],
+    target_url: str,
+    _url_source: str,
+    t_start: float,
+) -> Response:
     # ── Step 4: Auth enforcement ───────────────────────────────────────────
     await enforce_auth(api, request, db)
 

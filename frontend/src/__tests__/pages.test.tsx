@@ -27,6 +27,7 @@ jest.mock("../services/auth", () => ({
   register: jest.fn(),
   resetPassword: jest.fn(),
   getCurrentUserInfo: jest.fn(),
+  checkEmailAvailable: jest.fn().mockResolvedValue({ valid: true, available: true }),
 }));
 
 import * as authService from "../services/auth";
@@ -77,10 +78,10 @@ beforeEach(() => {
 // Dashboard
 // ===========================================================================
 describe("Dashboard", () => {
-  test("shows welcome message with profile email", () => {
+  test("shows who is signed in", () => {
     setProfile({ email: "alice@example.com" });
     withRouter(<Dashboard />);
-    expect(screen.getByText(/Welcome, alice@example.com/i)).toBeTruthy();
+    expect(screen.getByText(/Signed in as alice@example.com/i)).toBeTruthy();
   });
 
   test("shows loading indicator when profile is null", () => {
@@ -95,11 +96,14 @@ describe("Dashboard", () => {
     expect(screen.getByRole("button", { name: /control plane/i })).toBeTruthy();
   });
 
-  test("clicking Logout calls logout service", async () => {
+  // Sign-out lives in the header's avatar menu, not on the dashboard
+  test("shows the quick links", () => {
     setProfile();
     withRouter(<Dashboard />);
-    fireEvent.click(screen.getByRole("button", { name: /logout/i }));
-    await waitFor(() => expect(mockLogout).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("button", { name: /audit logs/i })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /secrets/i })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /logout/i })).toBeNull();
+    expect(mockLogout).not.toHaveBeenCalled();
   });
 
   test("renders dashboard heading", () => {
@@ -251,11 +255,20 @@ describe("Login page", () => {
 import Register from "../pages/Register";
 
 describe("Register page", () => {
+  async function fillValid(email: string) {
+    fireEvent.change(screen.getByLabelText(/^email/i), { target: { value: email } });
+    fireEvent.change(screen.getByLabelText(/^password/i), { target: { value: "secure123" } });
+    fireEvent.change(screen.getByLabelText(/^confirm password/i), { target: { value: "secure123" } });
+    await screen.findByText("Email is available", {}, { timeout: 2000 });
+    fireEvent.click(screen.getByLabelText(/i accept the terms of use/i));
+    fireEvent.click(screen.getByRole("button", { name: /create account/i }));
+  }
+
   test("renders all form fields", () => {
     withRouter(<Register />);
-    expect(screen.getByPlaceholderText(/email/i)).toBeTruthy();
-    const pwFields = screen.getAllByPlaceholderText(/password/i);
-    expect(pwFields.length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByLabelText(/^email/i)).toBeTruthy();
+    expect(screen.getByLabelText(/^password/i)).toBeTruthy();
+    expect(screen.getByLabelText(/^confirm password/i)).toBeTruthy();
   });
 
   test("successful registration navigates away", async () => {
@@ -270,46 +283,30 @@ describe("Register page", () => {
       is_superuser: false,
     });
     withRouter(<Register />);
-    fireEvent.change(screen.getByPlaceholderText(/email/i), {
-      target: { value: "new@example.com" },
-    });
-    const pws = screen.getAllByPlaceholderText(/password/i);
-    fireEvent.change(pws[0], { target: { value: "secure123" } });
-    fireEvent.change(pws[1], { target: { value: "secure123" } });
-    fireEvent.click(screen.getByLabelText(/i accept terms of use/i));
-    fireEvent.click(screen.getByRole("button", { name: /register now/i }));
+    await fillValid("new@example.com");
     await waitFor(() => expect(mockRegister).toHaveBeenCalled());
+    await waitFor(() => expect(mockMe).toHaveBeenCalled());
   });
 
-  test("shows api error on registration failure", async () => {
-    mockRegister.mockResolvedValueOnce({ error: "Email already exists" });
+  test("shows the server's error on registration failure", async () => {
+    mockRegister.mockRejectedValueOnce({ response: { status: 400, data: { detail: "Email domain not allowed" } } });
     withRouter(<Register />);
-    fireEvent.change(screen.getByPlaceholderText(/email/i), {
-      target: { value: "dup@example.com" },
-    });
-    const pws = screen.getAllByPlaceholderText(/password/i);
-    fireEvent.change(pws[0], { target: { value: "password1" } });
-    fireEvent.change(pws[1], { target: { value: "password1" } });
-    fireEvent.click(screen.getByLabelText(/i accept terms of use/i));
-    fireEvent.click(screen.getByRole("button", { name: /register now/i }));
-    await waitFor(() =>
-      expect(screen.getByText(/email already exists/i)).toBeTruthy(),
-    );
+    await fillValid("dup@example.com");
+    expect(await screen.findByText(/email domain not allowed/i)).toBeTruthy();
+  });
+
+  test("a duplicate email (409) is shown on the email field", async () => {
+    mockRegister.mockRejectedValueOnce({ response: { status: 409, data: { detail: "taken" } } });
+    withRouter(<Register />);
+    await fillValid("dup@example.com");
+    expect(await screen.findByText(/already registered/i)).toBeTruthy();
   });
 
   test("shows generic error on network failure", async () => {
     mockRegister.mockRejectedValueOnce(new Error("Network error"));
     withRouter(<Register />);
-    fireEvent.change(screen.getByPlaceholderText(/email/i), {
-      target: { value: "new@example.com" },
-    });
-    const pws = screen.getAllByPlaceholderText(/password/i);
-    fireEvent.change(pws[0], { target: { value: "password1" } });
-    fireEvent.change(pws[1], { target: { value: "password1" } });
-    fireEvent.click(screen.getByLabelText(/i accept terms of use/i));
-    fireEvent.click(screen.getByRole("button", { name: /register now/i }));
-    await waitFor(() =>
-      expect(screen.getByText(/registration failed/i)).toBeTruthy(),
-    );
+    await fillValid("new@example.com");
+    expect(await screen.findByText(/registration failed/i)).toBeTruthy();
   });
 });
+
